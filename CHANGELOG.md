@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.2.1 (2026-12-14)
+- `wheel doctor` no longer fails when ~/.local/bin is only missing from a non-interactive ssh PATH.
+
 ## 0.2.0 (2026-12-14)
 - One-command install: `install.sh` clones the repo if needed, links only the agents it finds, and runs `wheel doctor`.
 - Works from a Mac: `--remote homelab` (or auto-detect) sends every command to the homelab ledger over ssh.

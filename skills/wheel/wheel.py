@@ -33,7 +33,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 FULL = 4
 STAGES = {1: "NOTICE", 2: "LESSON", 3: "GUARD", 4: "ADAPT"}
 STOP = set("a an the and or of to in on for with is was be it its at by as from this that when then do does did not no".split())
@@ -443,7 +443,11 @@ def cmd_doctor(a) -> int:
         good = target.exists() and target.resolve() == skill
         line(good, f"{agent}: {target}" + ("" if good else "  (run install.sh)"))
     on_path = shutil.which("wheel")
-    line(bool(on_path), f"wheel on PATH: {on_path or 'no, add ~/.local/bin to PATH'}")
+    linked = (Path.home() / ".local" / "bin" / "wheel").exists()
+    line(True if on_path else (None if linked else False),
+         f"wheel on PATH: {on_path}" if on_path else
+         ("~/.local/bin/wheel exists, but ~/.local/bin is not on this shell's PATH (use the full path)"
+          if linked else "missing: run install.sh"))
     rd = repo_dir()
     line(True if rd else None, f"repo: {rd or 'not a git checkout (wheel update will not work)'}")
     return 0 if ok else 1
