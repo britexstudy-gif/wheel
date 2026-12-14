@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""wheel: a shared adaptation ledger for homelab agents.
+"""wheel: a shared learning loop for AI agents.
 
-Every time an agent is hit by the same problem (a failure, a user correction,
+Works with any agent that can run a shell command. Every time an agent is hit by the same problem (a failure, a user correction,
 a slow or wasted step), it spins that problem's wheel. Each turn asks for a
 stronger response, until the agents are fully adapted to it:
 
@@ -33,11 +33,18 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 FULL = 4
 STAGES = {1: "NOTICE", 2: "LESSON", 3: "GUARD", 4: "ADAPT"}
 STOP = set("a an the and or of to in on for with is was be it its at by as from this that when then do does did not no".split())
-AGENTS = {"claude", "antigravity", "opencode", "hermes", "harness", "user"}
+AGENT_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+
+
+def agent_name(v: str) -> str:
+    v = v.strip().lower()
+    if not AGENT_NAME.match(v):
+        raise argparse.ArgumentTypeError("agent name: letters, digits, . _ - (max 32)")
+    return v
 
 
 # ---------- paths and config ----------
@@ -50,11 +57,12 @@ AGENT_DIRS = {  # agent: (home folder that proves the agent is installed, skills
     "hermes": (".hermes", ".hermes/skills/productivity"),
     "antigravity": (".gemini", ".gemini/config/skills"),
     "harness": (".deepseek", ".deepseek/skills"),
+    "codex": (".codex", ".codex/skills"),
 }
 
 
 def config() -> dict:
-    """~/.wheel/config holds key=value lines, e.g. remote=homelab."""
+    """~/.wheel/config holds key=value lines, e.g. remote=myserver."""
     out = {}
     if CONFIG.exists():
         for line in CONFIG.read_text().splitlines():
@@ -65,18 +73,19 @@ def config() -> dict:
 
 
 def remote_host() -> str | None:
-    """Where the shared ledger lives when this machine has none (e.g. a Mac talking to the homelab)."""
+    """Where the shared ledger lives when this machine has none (e.g. a laptop using a server's ledger)."""
     if os.environ.get("WHEEL_LOCAL") or os.environ.get("WHEEL_LEDGER") or os.environ.get("WHEEL_VAULT"):
         return None
     return os.environ.get("WHEEL_REMOTE") or config().get("remote") or None
 
 
 def vault() -> Path | None:
-    v = os.environ.get("WHEEL_VAULT")
+    """A notes folder (e.g. an Obsidian vault) shared by the agents. Optional."""
+    v = os.environ.get("WHEEL_VAULT") or config().get("vault")
     if v:
         return Path(v).expanduser()
-    d = Path.home() / "vault"
-    return d if d.is_dir() else None
+    d = Path.home() / "vault"  # older installs: a vault at ~/vault with an Agents folder
+    return d if (d / "Agents").is_dir() else None
 
 
 def ledger_path() -> Path:
@@ -479,13 +488,13 @@ def main(argv=None) -> int:
     if host and argv and argv[0] not in LOCAL_ONLY:
         return forward(argv, host)
 
-    p = argparse.ArgumentParser(prog="wheel", description="Shared adaptation ledger for homelab agents.")
+    p = argparse.ArgumentParser(prog="wheel", description="A shared learning loop for AI agents.")
     p.add_argument("--version", action="version", version=f"wheel {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("spin", help="a problem hit: turn its wheel")
     s.add_argument("phenomenon", help="short name of the problem, e.g. 'npm deps half installed'")
-    s.add_argument("--agent", required=True, choices=sorted(AGENTS))
+    s.add_argument("--agent", required=True, type=agent_name, help="your name: claude, codex, cursor, ...")
     s.add_argument("--evidence", required=True, help="what happened, one line")
     s.add_argument("--lesson", help="when X, do Y (why: Z)")
     s.add_argument("--guard", help="a check to run before matching tasks")

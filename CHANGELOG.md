@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 (2026-12-14)
+- For every agent: any agent name works with `--agent`, Codex is detected, and `install.sh --skills-dir DIR` adds the skill to any other agent.
+- `SKILL.md` is now general; setup-specific notes moved to the optional `team.md`.
+- Notes folder is a setting (`install.sh --vault DIR`) instead of always `~/vault`.
+- Plain-language README.
+
 ## 0.2.1 (2026-12-14)
 - `wheel doctor` no longer fails when ~/.local/bin is only missing from a non-interactive ssh PATH.
 
@@ -13,4 +19,4 @@
 - CI runs the tests and a real install on Linux and macOS.
 
 ## 0.1.0 (2026-12-14)
-- First wheel: notice → lesson → guard → adapt, shared ledger, `import-lessons`, replaces adapt-recruit-improve.
+- First wheel: notice → lesson → guard → fix, shared ledger, `import-lessons`.

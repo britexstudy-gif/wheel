@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="420" viewBox="0 0 1280 420" role="img" aria-label="wheel: adapt once, every agent remembers">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="420" viewBox="0 0 1280 420" role="img" aria-label="wheel: a learning loop for any AI agent">
 <style>
 .bg{fill:#0c0b10} .t{font:700 92px -apple-system,'Segoe UI',Helvetica,Arial,sans-serif;fill:#f3ead8;letter-spacing:-3px}
 .tag{font:500 28px -apple-system,'Segoe UI',Helvetica,Arial,sans-serif;fill:#c9bfae}
@@ -20,6 +20,6 @@
 </g>
 <text x="76" y="150" class="t">wheel</text>
 <text x="80" y="200" class="tag">Adapt once. Every agent remembers.</text>
-<text x="80" y="238" class="sub">a shared adaptation loop for a team of AI agents</text>
+<text x="80" y="238" class="sub">a learning loop for any AI agent</text>
 <circle cx="90" cy="318" r="5" class="on"/><circle cx="105" cy="318" r="5" class="off"/><circle cx="120" cy="318" r="5" class="off"/><circle cx="135" cy="318" r="5" class="off"/><text x="80" y="350" class="stage">NOTICE</text><text x="80" y="372" class="sdesc">log the hit</text><text x="238" y="350" class="arrow">→</text><circle cx="280" cy="318" r="5" class="on"/><circle cx="295" cy="318" r="5" class="on"/><circle cx="310" cy="318" r="5" class="off"/><circle cx="325" cy="318" r="5" class="off"/><text x="270" y="350" class="stage">LESSON</text><text x="270" y="372" class="sdesc">when X, do Y</text><text x="428" y="350" class="arrow">→</text><circle cx="470" cy="318" r="5" class="on"/><circle cx="485" cy="318" r="5" class="on"/><circle cx="500" cy="318" r="5" class="on"/><circle cx="515" cy="318" r="5" class="off"/><text x="460" y="350" class="stage">GUARD</text><text x="460" y="372" class="sdesc">check first</text><text x="618" y="350" class="arrow">→</text><circle cx="660" cy="318" r="5" class="on"/><circle cx="675" cy="318" r="5" class="on"/><circle cx="690" cy="318" r="5" class="on"/><circle cx="705" cy="318" r="5" class="on"/><text x="650" y="350" class="stage">ADAPT</text><text x="650" y="372" class="sdesc">fix for good</text>
 </svg>

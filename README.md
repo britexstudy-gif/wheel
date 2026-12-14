@@ -1,73 +1,85 @@
-<p align="center"><img src=".github/assets/banner.svg" alt="wheel: adapt once, every agent remembers" width="100%"></p>
+<p align="center"><img src=".github/assets/banner.svg" alt="wheel: a learning loop for any AI agent" width="100%"></p>
 
 <p align="center">
   <a href="https://github.com/britexstudy-gif/wheel/actions/workflows/test.yml"><img src="https://github.com/britexstudy-gif/wheel/actions/workflows/test.yml/badge.svg" alt="tests"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-e8c36a" alt="python 3.10+">
   <img src="https://img.shields.io/badge/dependencies-none-e8c36a" alt="no dependencies">
-  <img src="https://img.shields.io/badge/agents-Claude%20·%20Antigravity%20·%20OpenCode%20·%20Hermes%20·%20Harness-1a1a1a" alt="agents">
 </p>
 
-## Install in one line
+# wheel
+
+**AI agents repeat the same mistakes. wheel makes them stop.**
+
+Every time an agent hits a problem it has seen before, it "turns the wheel" for that problem.
+Each turn asks for a stronger fix. After four turns the problem has a lasting fix, and every agent
+that shares the wheel knows about it.
+
+It works with **any agent that can run a shell command**: Claude Code, Codex, Cursor, Gemini,
+Antigravity, OpenCode, Hermes, your own scripts. Several agents can share one wheel, even on different machines.
+
+## How it works
+
+```
+1st time   NOTICE   write down what happened
+2nd time   LESSON   a short rule: "when X, do Y"
+3rd time   GUARD    a check every agent sees before a similar task
+4th time   FIX      the agent asks you for a lasting fix (a script, a test, a setting)
+again?     REGRESSED: the fix did not hold, back to GUARD
+```
+
+For example:
+
+```bash
+$ wheel guard fix the npm build
+☸ guards for this task (check each before you start):
+- [npm-deps-half-installed] run npm ls --depth=0 before trusting node_modules
+```
+
+## Install
 
 ```bash
 gh repo clone britexstudy-gif/wheel ~/projects/wheel && ~/projects/wheel/install.sh
 ```
 
-It links the skill into every agent it finds (Claude Code, OpenCode, Hermes, Antigravity, DeepSeek Harness),
-puts `wheel` in `~/.local/bin`, and ends with `wheel doctor`. On a second machine (a Mac) it finds the
-homelab over ssh and uses that ledger, so every agent shares one wheel. Options: `--remote <host>`,
-`--local`, `--uninstall`. Later: `wheel update`.
+That's it. The installer adds the skill to every agent it finds on your machine (Claude Code, Codex,
+OpenCode, Hermes, Antigravity, DeepSeek Harness and the shared `~/.agents/skills` folder), puts the
+`wheel` command in `~/.local/bin`, and checks the result. Nothing else to install: just Python 3.
 
-An adaptation loop for a team of AI agents, inspired by Mahoraga's wheel: each time the same problem
-hits, its wheel turns one step and the answer gets stronger, until every agent is adapted to it.
+| Want to... | Run |
+|---|---|
+| add it to another agent too | `install.sh --skills-dir ~/.cursor/skills` |
+| share one wheel between machines | `install.sh --remote my-server` |
+| also write lessons into an Obsidian vault | `install.sh --vault ~/my-vault` |
+| check everything is set up | `wheel doctor` |
+| get the newest version | `wheel update` |
+| remove it (your lessons stay) | `install.sh --uninstall` |
 
-```
-hit ──► turn 1  NOTICE   log it with evidence
-hit ──► turn 2  LESSON   "when X, do Y (why)" → Agents/Lessons.md, read by every agent
-hit ──► turn 3  GUARD    a check that `wheel guard` shows before matching tasks
-hit ──► turn 4  ADAPT    propose a permanent fix → user approves → `wheel adapt`
-hit after adapt ──► REGRESSED, back to turn 3: the fix did not hold
-```
+## Commands
 
-It is built for a homelab where five agents (Claude Code, Antigravity, OpenCode, Hermes, DeepSeek
-Harness) share one Obsidian vault. One agent's hit turns the wheel for all of them.
+| Command | What it does |
+|---|---|
+| `wheel guard <task words>` | before a task: the checks that match it |
+| `wheel spin "<problem>" --agent <name> --evidence "<what happened>"` | after a mistake: turn its wheel |
+| `wheel adapt <id> --change "<what changed>"` | mark a problem fixed (after you approved the fix) |
+| `wheel status` | every wheel and how far it has turned |
+| `wheel stats` | is it working? the repeat rate should go down |
+| `wheel import-lessons` | turn an existing `Lessons.md` into wheels |
 
-## What's in it
+## Safe by design
+
+- **You stay in charge.** Agents can write lessons and checks, but a lasting fix needs your OK.
+  No agent can change the skill or its own rules on its own.
+- **No secrets stored.** Tokens, API keys and `password=...` are replaced with `[REDACTED]`.
+- **Many agents at once.** The ledger is one JSON file with a lock, so agents never overwrite each other.
+
+## Files
 
 | Path | What |
 |---|---|
-| `skills/wheel/SKILL.md` | The skill every agent loads: adapt before a task, recruit other agents, turn the wheel after |
-| `skills/wheel/wheel.py` | The CLI. Python 3 standard library only, file-locked JSON ledger |
-| `tests/test_wheel.py` | Unit tests: `python3 -m unittest` |
-| `install.sh` | One-command install, update and uninstall for every agent found |
-| `.github/workflows/test.yml` | Tests plus a real install on Linux and macOS |
+| `skills/wheel/SKILL.md` | the instructions every agent reads |
+| `skills/wheel/team.md` | optional notes for one team setup (who does what, house rules) |
+| `skills/wheel/wheel.py` | the `wheel` command, Python standard library only |
+| `install.sh` | install, update and uninstall |
+| `tests/` | run `python3 -m unittest` |
 
-## Use
-
-```bash
-wheel guard fix the npm build                     # before a task: what to check
-wheel spin "npm deps half installed" --agent claude --evidence "next was missing, 377 type errors"
-wheel spin "npm deps half installed" --agent opencode --evidence "same again" \
-  --lesson "when node_modules exists, run npm ls --depth=0 first (why: half installs fake errors)"
-wheel import-lessons                              # first run: seed wheels from Agents/Lessons.md
-wheel status --open                               # wheels not yet adapted
-wheel stats                                       # repeat rate should fall over time
-wheel adapt npm-deps-half-installed --change "setup.sh runs npm ls"   # only after the user's OK
-wheel doctor                                      # is everything linked and reachable?
-```
-
-Secrets are never stored: tokens, API keys and `password=...` in a spin are replaced with `[REDACTED]`.
-
-The ledger lives at `~/vault/Agents/Wheel/ledger.json` and the board at `~/vault/Agents/Wheel.md`.
-Without a vault it uses `~/.wheel/ledger.json`. Override with `WHEEL_VAULT` or `WHEEL_LEDGER`.
-
-## How it improves itself
-
-The repeat rate (hits on problems already seen ÷ all hits) is the loop's score. When the wheel itself
-fails (a guard misses, a merge joins two different problems), agents spin a `wheel:` problem. Its
-full-turn proposal is a change to this repo, and it lands only with the user's OK and passing tests.
-No agent edits the skill, the CLI or the ledger on its own.
-
-## Changes
-
-See [CHANGELOG.md](CHANGELOG.md).
+See [CHANGELOG.md](CHANGELOG.md) for what changed.

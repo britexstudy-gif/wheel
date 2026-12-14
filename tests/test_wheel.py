@@ -147,6 +147,13 @@ class WheelTest(unittest.TestCase):
         self.assertEqual(calls[0][:4], ["ssh", "-o", "ConnectTimeout=10", "homelab"])
         self.assertIn("'it'\"'\"'s broken'", calls[0][4])
 
+    def test_any_agent_name_works(self):
+        _, out = run("spin", "x happened", "--agent", "Cursor", "--evidence", "e")
+        self.assertIn("turn 1/4", out)
+        self.assertEqual(self.ledger()["wheels"]["x-happened"]["hits"][0]["agent"], "cursor")
+        with self.assertRaises(SystemExit):
+            run("spin", "x", "--agent", "bad name!", "--evidence", "e")
+
     def test_version(self):
         with self.assertRaises(SystemExit):
             run("--version")
