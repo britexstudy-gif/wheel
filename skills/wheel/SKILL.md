@@ -13,9 +13,10 @@ Like Mahoraga's wheel, every hit from the same problem turns its wheel one step,
 for a stronger answer. After four turns the agents are adapted to it for good. One agent's hit
 counts for all of them.
 
-**Run the wheel:** on the homelab, `wheel <command>`, from `~/.local/bin/wheel`.
-From a Mac, use `ssh homelab ~/.local/bin/wheel <command>`. Read the board any time with
-`obsidian_read("Agents/Wheel.md")`.
+**Run the wheel:** `wheel <command>` (it lives in `~/.local/bin/wheel`). On a Mac installed with
+`--remote homelab`, the same command talks to the homelab ledger over ssh. If `wheel` is missing or
+acts up, run `wheel doctor`, or `~/projects/wheel/install.sh` to (re)install. Read the board any time
+with `obsidian_read("Agents/Wheel.md")`.
 
 ## 1. Adapt (before you start)
 
@@ -70,6 +71,7 @@ time on something avoidable, or a guard did not stop a problem. Spin once per di
 wheel spin "<short problem name>" --agent <you> --evidence "<what happened, one line>"
 ```
 
+Never put secrets in a spin; `wheel` redacts tokens and keys it recognises, but do not rely on that.
 Name the problem the way it would show up next time ("npm deps half installed", "cycles optix crash
 on 3050"), not after this task. `wheel` merges it into an existing wheel when the words match and
 prints which wheel it turned. If it merged into the wrong one, spin again with `--new`.

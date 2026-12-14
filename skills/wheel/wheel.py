@@ -25,18 +25,51 @@ import fcntl
 import json
 import os
 import re
+import shlex
+import shutil
+import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+__version__ = "0.2.0"
 FULL = 4
 STAGES = {1: "NOTICE", 2: "LESSON", 3: "GUARD", 4: "ADAPT"}
 STOP = set("a an the and or of to in on for with is was be it its at by as from this that when then do does did not no".split())
 AGENTS = {"claude", "antigravity", "opencode", "hermes", "harness", "user"}
 
 
-# ---------- paths ----------
+# ---------- paths and config ----------
+
+CONFIG = Path.home() / ".wheel" / "config"
+AGENT_DIRS = {  # agent: (home folder that proves the agent is installed, skills folder)
+    "shared": (".agents", ".agents/skills"),
+    "claude": (".claude", ".claude/skills"),
+    "opencode": (".config/opencode", ".config/opencode/skills"),
+    "hermes": (".hermes", ".hermes/skills/productivity"),
+    "antigravity": (".gemini", ".gemini/config/skills"),
+    "harness": (".deepseek", ".deepseek/skills"),
+}
+
+
+def config() -> dict:
+    """~/.wheel/config holds key=value lines, e.g. remote=homelab."""
+    out = {}
+    if CONFIG.exists():
+        for line in CONFIG.read_text().splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip()
+    return out
+
+
+def remote_host() -> str | None:
+    """Where the shared ledger lives when this machine has none (e.g. a Mac talking to the homelab)."""
+    if os.environ.get("WHEEL_LOCAL") or os.environ.get("WHEEL_LEDGER") or os.environ.get("WHEEL_VAULT"):
+        return None
+    return os.environ.get("WHEEL_REMOTE") or config().get("remote") or None
+
 
 def vault() -> Path | None:
     v = os.environ.get("WHEEL_VAULT")
@@ -84,8 +117,26 @@ def locked_ledger(write: bool = True):
 
 # ---------- matching ----------
 
+def stem(w: str) -> str:
+    for suf in ("ing", "ed", "es", "s"):
+        if len(w) > len(suf) + 3 and w.endswith(suf):
+            return w[: -len(suf)]
+    return w
+
+
 def tokens(text: str) -> set[str]:
-    return {w for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in STOP and len(w) > 1}
+    return {stem(w) for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in STOP and len(w) > 1}
+
+
+SECRET_RE = re.compile(
+    r"(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}"
+    r"|xox[abp]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"|(?i:(?:api[_-]?key|token|secret|password|passwd)\s*[=:]\s*)\S+)")
+
+
+def scrub(text: str | None) -> str | None:
+    """Never store secrets in the shared ledger."""
+    return SECRET_RE.sub("[REDACTED]", text) if text else text
 
 
 def slug(text: str) -> str:
@@ -147,6 +198,8 @@ def append_lesson(agent: str, lesson: str) -> str:
 
 def cmd_spin(a) -> int:
     agent = a.agent.lower()
+    for f in ("phenomenon", "evidence", "lesson", "guard", "proposal"):
+        setattr(a, f, scrub(getattr(a, f)))
     with locked_ledger() as data:
         wid, score = (None, 0.0) if a.new else find(data, a.phenomenon)
         if wid is None:
@@ -243,7 +296,10 @@ def cmd_guard(a) -> int:
     print("☸ guards for this task (check each before you start):")
     for _, _, wid, wh in rows[: a.limit]:
         flag = " REGRESSED" if wh["status"] == "regressed" else ""
-        print(f"- [{wid}]{flag} {wh.get('guard') or wh.get('lesson')}")
+        text = wh.get('guard') or wh.get('lesson') or ""
+        if not a.full and len(text) > 220:
+            text = text[:217].rstrip() + "..."
+        print(f"- [{wid}]{flag} {text}")
         if wh.get("adaptation"):
             print(f"    fixed by: {wh['adaptation']}")
     return 0
@@ -349,10 +405,78 @@ def render(data: dict) -> str | None:
     return str(out)
 
 
+def repo_dir() -> Path | None:
+    d = Path(__file__).resolve().parents[2]
+    return d if (d / ".git").exists() else None
+
+
+def cmd_doctor(a) -> int:
+    ok = True
+
+    def line(good, msg):
+        nonlocal ok
+        ok = ok and good is not False
+        mark = {True: "ok ", False: "BAD", None: " - "}[good]
+        print(f"[{mark}] {msg}")
+
+    print(f"☸ wheel {__version__}, python {sys.version.split()[0]}")
+    host = remote_host()
+    if host:
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host,
+                            "~/.local/bin/wheel", "--version"], capture_output=True, text=True)
+        line(r.returncode == 0, f"remote ledger on {host}: " + (r.stdout.strip() or r.stderr.strip()[:120]))
+    else:
+        v = vault()
+        line(True if v else None, f"vault: {v}" if v else "vault: none, using ~/.wheel (fine on one machine)")
+        lp = ledger_path()
+        try:
+            lp.parent.mkdir(parents=True, exist_ok=True)
+            line(os.access(lp.parent, os.W_OK), f"ledger: {lp}")
+        except OSError as e:
+            line(False, f"ledger: {lp} ({e})")
+    skill = Path(__file__).resolve().parent
+    for agent, (home, skills) in AGENT_DIRS.items():
+        if not (Path.home() / home).exists():
+            line(None, f"{agent}: not installed here")
+            continue
+        target = Path.home() / skills / "wheel"
+        good = target.exists() and target.resolve() == skill
+        line(good, f"{agent}: {target}" + ("" if good else "  (run install.sh)"))
+    on_path = shutil.which("wheel")
+    line(bool(on_path), f"wheel on PATH: {on_path or 'no, add ~/.local/bin to PATH'}")
+    rd = repo_dir()
+    line(True if rd else None, f"repo: {rd or 'not a git checkout (wheel update will not work)'}")
+    return 0 if ok else 1
+
+
+def cmd_update(a) -> int:
+    rd = repo_dir()
+    if not rd:
+        print("not a git checkout: reinstall with install.sh", file=sys.stderr)
+        return 1
+    r = subprocess.run(["git", "-C", str(rd), "pull", "--ff-only"])
+    if r.returncode:
+        return r.returncode
+    return subprocess.run(["bash", str(rd / "install.sh"), "--quiet"]).returncode
+
+
+def forward(argv: list[str], host: str) -> int:
+    cmd = "~/.local/bin/wheel " + " ".join(shlex.quote(x) for x in argv)
+    return subprocess.run(["ssh", "-o", "ConnectTimeout=10", host, cmd]).returncode
+
+
 # ---------- cli ----------
 
+LOCAL_ONLY = {"doctor", "update", "--version", "-h", "--help"}
+
 def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    host = remote_host()
+    if host and argv and argv[0] not in LOCAL_ONLY:
+        return forward(argv, host)
+
     p = argparse.ArgumentParser(prog="wheel", description="Shared adaptation ledger for homelab agents.")
+    p.add_argument("--version", action="version", version=f"wheel {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("spin", help="a problem hit: turn its wheel")
@@ -373,6 +497,7 @@ def main(argv=None) -> int:
     s = sub.add_parser("guard", help="before a task: show guards that match its words")
     s.add_argument("keywords", nargs="*")
     s.add_argument("--limit", type=int, default=8)
+    s.add_argument("--full", action="store_true", help="do not shorten long lessons")
     s.set_defaults(fn=cmd_guard)
 
     s = sub.add_parser("status", help="list wheels")
@@ -385,6 +510,12 @@ def main(argv=None) -> int:
 
     s = sub.add_parser("import-lessons", help="seed wheels from Agents/Lessons.md (safe to rerun)")
     s.set_defaults(fn=cmd_import)
+
+    s = sub.add_parser("doctor", help="check the install: links, ledger, PATH, remote")
+    s.set_defaults(fn=cmd_doctor)
+
+    s = sub.add_parser("update", help="git pull the wheel repo and relink")
+    s.set_defaults(fn=cmd_update)
 
     s = sub.add_parser("render", help="rewrite Agents/Wheel.md")
     s.set_defaults(fn=cmd_render)

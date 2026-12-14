@@ -1,4 +1,22 @@
-# ☸ wheel
+<p align="center"><img src=".github/assets/banner.svg" alt="wheel: adapt once, every agent remembers" width="100%"></p>
+
+<p align="center">
+  <a href="https://github.com/britexstudy-gif/wheel/actions/workflows/test.yml"><img src="https://github.com/britexstudy-gif/wheel/actions/workflows/test.yml/badge.svg" alt="tests"></a>
+  <img src="https://img.shields.io/badge/python-3.10%2B-e8c36a" alt="python 3.10+">
+  <img src="https://img.shields.io/badge/dependencies-none-e8c36a" alt="no dependencies">
+  <img src="https://img.shields.io/badge/agents-Claude%20·%20Antigravity%20·%20OpenCode%20·%20Hermes%20·%20Harness-1a1a1a" alt="agents">
+</p>
+
+## Install in one line
+
+```bash
+gh repo clone britexstudy-gif/wheel ~/projects/wheel && ~/projects/wheel/install.sh
+```
+
+It links the skill into every agent it finds (Claude Code, OpenCode, Hermes, Antigravity, DeepSeek Harness),
+puts `wheel` in `~/.local/bin`, and ends with `wheel doctor`. On a second machine (a Mac) it finds the
+homelab over ssh and uses that ledger, so every agent shares one wheel. Options: `--remote <host>`,
+`--local`, `--uninstall`. Later: `wheel update`.
 
 An adaptation loop for a team of AI agents, inspired by Mahoraga's wheel: each time the same problem
 hits, its wheel turns one step and the answer gets stronger, until every agent is adapted to it.
@@ -21,7 +39,8 @@ Harness) share one Obsidian vault. One agent's hit turns the wheel for all of th
 | `skills/wheel/SKILL.md` | The skill every agent loads: adapt before a task, recruit other agents, turn the wheel after |
 | `skills/wheel/wheel.py` | The CLI. Python 3 standard library only, file-locked JSON ledger |
 | `tests/test_wheel.py` | Unit tests: `python3 -m unittest` |
-| `install.sh` | Links the skill into every agent's skill folder and `wheel` into `~/.local/bin` |
+| `install.sh` | One-command install, update and uninstall for every agent found |
+| `.github/workflows/test.yml` | Tests plus a real install on Linux and macOS |
 
 ## Use
 
@@ -34,7 +53,10 @@ wheel import-lessons                              # first run: seed wheels from 
 wheel status --open                               # wheels not yet adapted
 wheel stats                                       # repeat rate should fall over time
 wheel adapt npm-deps-half-installed --change "setup.sh runs npm ls"   # only after the user's OK
+wheel doctor                                      # is everything linked and reachable?
 ```
+
+Secrets are never stored: tokens, API keys and `password=...` in a spin are replaced with `[REDACTED]`.
 
 The ledger lives at `~/vault/Agents/Wheel/ledger.json` and the board at `~/vault/Agents/Wheel.md`.
 Without a vault it uses `~/.wheel/ledger.json`. Override with `WHEEL_VAULT` or `WHEEL_LEDGER`.
@@ -46,9 +68,6 @@ fails (a guard misses, a merge joins two different problems), agents spin a `whe
 full-turn proposal is a change to this repo, and it lands only with the user's OK and passing tests.
 No agent edits the skill, the CLI or the ledger on its own.
 
-## Install
+## Changes
 
-```bash
-git clone https://github.com/britexstudy-gif/wheel ~/projects/wheel
-~/projects/wheel/install.sh
-```
+See [CHANGELOG.md](CHANGELOG.md).

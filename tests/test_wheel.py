@@ -111,6 +111,46 @@ class WheelTest(unittest.TestCase):
         _, out = run("guard", "cycles", "render")
         self.assertIn("CUDA", out)
 
+    def test_secrets_are_redacted(self):
+        run("spin", "auth failed", "--agent", "claude",
+            "--evidence", "used token=abc123secret and ghp_" + "a" * 30)
+        text = json.dumps(self.ledger())
+        self.assertNotIn("abc123secret", text)
+        self.assertNotIn("ghp_aaaa", text)
+        self.assertIn("[REDACTED]", text)
+
+    def test_word_forms_merge(self):
+        self.spin(phen="render crashes on optix")
+        _, out = self.spin(phen="rendering crashed with optix")
+        self.assertIn("turn 2/4", out)
+
+    def test_guard_shortens_long_lessons(self):
+        self.spin(phen="long one")
+        self.spin("--lesson", "when long one happens " + "x" * 400, phen="long one")
+        _, out = run("guard", "long")
+        self.assertIn("...", out)
+        _, out = run("guard", "long", "--full")
+        self.assertIn("x" * 400, out)
+
+    def test_remote_mode_forwards_over_ssh(self):
+        os.environ.pop("WHEEL_VAULT")
+        os.environ["WHEEL_REMOTE"] = "homelab"
+        calls = []
+        real = wheel.subprocess.run
+        wheel.subprocess.run = lambda cmd, **k: calls.append(cmd) or type("R", (), {"returncode": 0})()
+        try:
+            code = wheel.main(["spin", "it's broken", "--agent", "claude", "--evidence", "x y"])
+        finally:
+            wheel.subprocess.run = real
+            os.environ.pop("WHEEL_REMOTE")
+        self.assertEqual(code, 0)
+        self.assertEqual(calls[0][:4], ["ssh", "-o", "ConnectTimeout=10", "homelab"])
+        self.assertIn("'it'\"'\"'s broken'", calls[0][4])
+
+    def test_version(self):
+        with self.assertRaises(SystemExit):
+            run("--version")
+
     def test_no_vault_uses_home_file(self):
         os.environ.pop("WHEEL_VAULT")
         os.environ["WHEEL_LEDGER"] = str(Path(self.tmp.name) / "l.json")
