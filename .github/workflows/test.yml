@@ -5,9 +5,10 @@ on:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python: ["3.10", "3.12", "3.13"]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -15,10 +16,21 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest -v
-      - name: install into a throwaway home
+      - name: one-line install into a throwaway home (macOS, Linux)
+        if: runner.os != 'Windows'
         run: |
-          export HOME="$RUNNER_TEMP/home" && mkdir -p "$HOME/.claude"
-          bash install.sh --local
+          export WHEEL_SOURCE="$PWD" HOME="$RUNNER_TEMP/home" && mkdir -p "$HOME/.claude"
+          sh install.sh --local
           "$HOME/.local/bin/wheel" spin "ci smoke" --agent claude --evidence "ci"
           "$HOME/.local/bin/wheel" doctor
-          bash install.sh --uninstall
+          "$HOME/.local/bin/wheel" setup --uninstall
+      - name: one-line install (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:WHEEL_SOURCE = "$PWD"; $env:WHEEL_ARGS = "--local"
+          New-Item -ItemType Directory -Force "$HOME\.claude" | Out-Null
+          ./install.ps1
+          wheel spin "ci smoke" --agent claude --evidence "ci"
+          wheel doctor
+          wheel setup --uninstall

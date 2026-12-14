@@ -37,22 +37,47 @@ $ wheel guard fix the npm build
 
 ## Install
 
+Pick the one line for your system. Each one installs the `wheel` command and adds the skill
+to every agent it finds (Claude Code, Codex, OpenCode, Hermes, Antigravity, DeepSeek Harness
+and the shared `~/.agents/skills` folder). You only need Python 3.10 or newer.
+
+**macOS or Linux**
+
 ```bash
-gh repo clone britexstudy-gif/wheel ~/projects/wheel && ~/projects/wheel/install.sh
+curl -fsSL https://raw.githubusercontent.com/britexstudy-gif/wheel/main/install.sh | sh
 ```
 
-That's it. The installer adds the skill to every agent it finds on your machine (Claude Code, Codex,
-OpenCode, Hermes, Antigravity, DeepSeek Harness and the shared `~/.agents/skills` folder), puts the
-`wheel` command in `~/.local/bin`, and checks the result. Nothing else to install: just Python 3.
+**Windows (PowerShell)**
+
+```powershell
+irm https://raw.githubusercontent.com/britexstudy-gif/wheel/main/install.ps1 | iex
+```
+
+**Homebrew**
+
+```bash
+brew tap britexstudy-gif/wheel https://github.com/britexstudy-gif/wheel && brew install agent-wheel && wheel setup
+```
+
+**pip, pipx or uv**
+
+```bash
+uv tool install git+https://github.com/britexstudy-gif/wheel && wheel setup
+pipx install git+https://github.com/britexstudy-gif/wheel && wheel setup
+pip install git+https://github.com/britexstudy-gif/wheel && wheel setup
+```
 
 | Want to... | Run |
 |---|---|
-| add it to another agent too | `install.sh --skills-dir ~/.cursor/skills` |
-| share one wheel between machines | `install.sh --remote my-server` |
-| also write lessons into an Obsidian vault | `install.sh --vault ~/my-vault` |
+| add it to another agent too | `wheel setup --skills-dir ~/.cursor/skills` |
+| share one wheel between machines | `wheel setup --remote my-server` |
+| also write lessons into an Obsidian vault | `wheel setup --vault ~/my-vault` |
 | check everything is set up | `wheel doctor` |
 | get the newest version | `wheel update` |
-| remove it (your lessons stay) | `install.sh --uninstall` |
+| remove it from your agents (your lessons stay) | `wheel setup --uninstall` |
+
+With the curl line, options go after `sh -s --`, for example `... | sh -s -- --remote my-server`.
+On Windows, set them first: `$env:WHEEL_ARGS="--remote my-server"`.
 
 ## Commands
 
@@ -76,10 +101,14 @@ OpenCode, Hermes, Antigravity, DeepSeek Harness and the shared `~/.agents/skills
 
 | Path | What |
 |---|---|
-| `skills/wheel/SKILL.md` | the instructions every agent reads |
-| `skills/wheel/team.md` | optional notes for one team setup (who does what, house rules) |
-| `skills/wheel/wheel.py` | the `wheel` command, Python standard library only |
-| `install.sh` | install, update and uninstall |
+| `src/agent_wheel/skill/SKILL.md` | the instructions every agent reads |
+| `src/agent_wheel/cli.py` | the `wheel` command, Python standard library only |
+| `src/agent_wheel/agents.py` | finds your agents and adds, checks and updates the skill |
+| `install.sh`, `install.ps1` | the one-line installers |
+| `Formula/agent-wheel.rb` | the Homebrew formula |
 | `tests/` | run `python3 -m unittest` |
+
+Notes that only fit your own setup (who does what, house rules) go in `~/.wheel/team.md`.
+`wheel setup` copies that file next to the skill for every agent.
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed.

@@ -7,8 +7,8 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "wheel"))
-import wheel  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from agent_wheel import agents, cli as wheel  # noqa: E402
 
 
 def run(*args):
@@ -24,11 +24,13 @@ class WheelTest(unittest.TestCase):
         self.vault = Path(self.tmp.name) / "vault"
         (self.vault / "Agents").mkdir(parents=True)
         os.environ["WHEEL_VAULT"] = str(self.vault)
+        os.environ["WHEEL_HOME_DIR"] = str(Path(self.tmp.name) / "dotwheel")
         os.environ.pop("WHEEL_LEDGER", None)
 
     def tearDown(self):
         self.tmp.cleanup()
         os.environ.pop("WHEEL_VAULT", None)
+        os.environ.pop("WHEEL_HOME_DIR", None)
 
     def ledger(self):
         return json.loads((self.vault / "Agents" / "Wheel" / "ledger.json").read_text())
@@ -166,6 +168,60 @@ class WheelTest(unittest.TestCase):
             self.assertTrue((Path(self.tmp.name) / "l.json").exists())
         finally:
             os.environ.pop("WHEEL_LEDGER")
+
+
+class SetupTest(unittest.TestCase):
+    """setup copies the skill into each installed agent, only ever touching its own copies."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.home)
+        os.environ["WHEEL_HOME_DIR"] = str(self.home / ".wheel")
+        (self.home / ".claude").mkdir()
+        self.real_ssh = agents.ssh_has_wheel
+        agents.ssh_has_wheel = lambda host: False
+
+    def tearDown(self):
+        agents.ssh_has_wheel = self.real_ssh
+        os.environ["HOME"] = self.old_home
+        os.environ.pop("WHEEL_HOME_DIR", None)
+        self.tmp.cleanup()
+
+    def test_setup_copies_to_found_agents_only(self):
+        code, _ = run("setup", "--quiet")
+        self.assertEqual(code, 0)
+        self.assertTrue((self.home / ".claude/skills/wheel/SKILL.md").exists())
+        self.assertTrue((self.home / ".agents/skills/wheel/SKILL.md").exists())
+        self.assertFalse((self.home / ".codex").exists())
+
+    def test_setup_keeps_foreign_folder_and_adds_extra_dir(self):
+        foreign = self.home / ".claude/skills/wheel"
+        foreign.mkdir(parents=True)
+        (foreign / "mine.txt").write_text("not ours")
+        run("setup", "--quiet", "--skills-dir", str(self.home / "cursor-skills"))
+        archived = list((self.home / "archive").glob("wheel-copy-*/mine.txt"))
+        self.assertEqual(len(archived), 1)
+        self.assertTrue((self.home / "cursor-skills/wheel/SKILL.md").exists())
+
+    def test_team_file_is_copied(self):
+        (self.home / ".wheel").mkdir()
+        (self.home / ".wheel/team.md").write_text("team notes")
+        run("setup", "--quiet")
+        self.assertEqual((self.home / ".claude/skills/wheel/team.md").read_text(), "team notes")
+
+    def test_old_copies_refresh_and_uninstall_removes_only_ours(self):
+        run("setup", "--quiet", "--remote", "myserver")
+        self.assertEqual(agents.read_conf()["remote"], "myserver")
+        marker = self.home / ".claude/skills/wheel/.agent-wheel"
+        marker.write_text("0.0.1\n")
+        agents.refresh()
+        self.assertEqual(marker.read_text().strip(), wheel.__version__)
+        (self.home / ".claude/skills/other").mkdir()
+        run("setup", "--uninstall", "--quiet")
+        self.assertFalse((self.home / ".claude/skills/wheel").exists())
+        self.assertTrue((self.home / ".claude/skills/other").exists())
 
 
 if __name__ == "__main__":

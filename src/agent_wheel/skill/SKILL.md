@@ -19,7 +19,7 @@ If a fixed problem hits again, the wheel says **REGRESSED** and goes back to tur
 
 All agents that share the wheel share the turns. One agent's mistake teaches all of them.
 
-Run it with `wheel <command>`. If the command is missing, run `wheel doctor` or the repo's `install.sh`.
+Run it with `wheel <command>`. If the command is missing, install it with the one-line command in the wheel README, then run `wheel doctor`.
 
 ## 1. Before a task
 

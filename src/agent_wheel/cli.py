@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import fcntl
 import json
 import os
 import re
@@ -33,7 +32,14 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-__version__ = "0.3.0"
+from . import __version__, agents
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+
 FULL = 4
 STAGES = {1: "NOTICE", 2: "LESSON", 3: "GUARD", 4: "ADAPT"}
 STOP = set("a an the and or of to in on for with is was be it its at by as from this that when then do does did not no".split())
@@ -49,27 +55,9 @@ def agent_name(v: str) -> str:
 
 # ---------- paths and config ----------
 
-CONFIG = Path.home() / ".wheel" / "config"
-AGENT_DIRS = {  # agent: (home folder that proves the agent is installed, skills folder)
-    "shared": (".agents", ".agents/skills"),
-    "claude": (".claude", ".claude/skills"),
-    "opencode": (".config/opencode", ".config/opencode/skills"),
-    "hermes": (".hermes", ".hermes/skills/productivity"),
-    "antigravity": (".gemini", ".gemini/config/skills"),
-    "harness": (".deepseek", ".deepseek/skills"),
-    "codex": (".codex", ".codex/skills"),
-}
-
-
 def config() -> dict:
-    """~/.wheel/config holds key=value lines, e.g. remote=myserver."""
-    out = {}
-    if CONFIG.exists():
-        for line in CONFIG.read_text().splitlines():
-            if "=" in line and not line.lstrip().startswith("#"):
-                k, v = line.split("=", 1)
-                out[k.strip()] = v.strip()
-    return out
+    """~/.wheel/config holds key=value lines, e.g. remote=myserver, vault=~/notes."""
+    return agents.read_conf()
 
 
 def remote_host() -> str | None:
@@ -104,13 +92,34 @@ def empty() -> dict:
     return {"version": 1, "wheels": {}}
 
 
+def lock_file(f, exclusive: bool) -> None:
+    if fcntl:
+        fcntl.flock(f, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+    else:
+        f.seek(0)
+        while True:
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+                return
+            except OSError:
+                continue
+
+
+def unlock_file(f) -> None:
+    if fcntl:
+        fcntl.flock(f, fcntl.LOCK_UN)
+    else:
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 @contextmanager
 def locked_ledger(write: bool = True):
     path = ledger_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = open(str(path) + ".lock", "a+")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+        lock_file(lock, write)
         data = json.loads(path.read_text()) if path.exists() and path.stat().st_size else empty()
         yield data
         if write:
@@ -120,7 +129,7 @@ def locked_ledger(write: bool = True):
             os.replace(tmp, path)
             render(data)
     finally:
-        fcntl.flock(lock, fcntl.LOCK_UN)
+        unlock_file(lock)
         lock.close()
 
 
@@ -414,65 +423,6 @@ def render(data: dict) -> str | None:
     return str(out)
 
 
-def repo_dir() -> Path | None:
-    d = Path(__file__).resolve().parents[2]
-    return d if (d / ".git").exists() else None
-
-
-def cmd_doctor(a) -> int:
-    ok = True
-
-    def line(good, msg):
-        nonlocal ok
-        ok = ok and good is not False
-        mark = {True: "ok ", False: "BAD", None: " - "}[good]
-        print(f"[{mark}] {msg}")
-
-    print(f"☸ wheel {__version__}, python {sys.version.split()[0]}")
-    host = remote_host()
-    if host:
-        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host,
-                            "~/.local/bin/wheel", "--version"], capture_output=True, text=True)
-        line(r.returncode == 0, f"remote ledger on {host}: " + (r.stdout.strip() or r.stderr.strip()[:120]))
-    else:
-        v = vault()
-        line(True if v else None, f"vault: {v}" if v else "vault: none, using ~/.wheel (fine on one machine)")
-        lp = ledger_path()
-        try:
-            lp.parent.mkdir(parents=True, exist_ok=True)
-            line(os.access(lp.parent, os.W_OK), f"ledger: {lp}")
-        except OSError as e:
-            line(False, f"ledger: {lp} ({e})")
-    skill = Path(__file__).resolve().parent
-    for agent, (home, skills) in AGENT_DIRS.items():
-        if not (Path.home() / home).exists():
-            line(None, f"{agent}: not installed here")
-            continue
-        target = Path.home() / skills / "wheel"
-        good = target.exists() and target.resolve() == skill
-        line(good, f"{agent}: {target}" + ("" if good else "  (run install.sh)"))
-    on_path = shutil.which("wheel")
-    linked = (Path.home() / ".local" / "bin" / "wheel").exists()
-    line(True if on_path else (None if linked else False),
-         f"wheel on PATH: {on_path}" if on_path else
-         ("~/.local/bin/wheel exists, but ~/.local/bin is not on this shell's PATH (use the full path)"
-          if linked else "missing: run install.sh"))
-    rd = repo_dir()
-    line(True if rd else None, f"repo: {rd or 'not a git checkout (wheel update will not work)'}")
-    return 0 if ok else 1
-
-
-def cmd_update(a) -> int:
-    rd = repo_dir()
-    if not rd:
-        print("not a git checkout: reinstall with install.sh", file=sys.stderr)
-        return 1
-    r = subprocess.run(["git", "-C", str(rd), "pull", "--ff-only"])
-    if r.returncode:
-        return r.returncode
-    return subprocess.run(["bash", str(rd / "install.sh"), "--quiet"]).returncode
-
-
 def forward(argv: list[str], host: str) -> int:
     cmd = "~/.local/bin/wheel " + " ".join(shlex.quote(x) for x in argv)
     return subprocess.run(["ssh", "-o", "ConnectTimeout=10", host, cmd]).returncode
@@ -480,7 +430,7 @@ def forward(argv: list[str], host: str) -> int:
 
 # ---------- cli ----------
 
-LOCAL_ONLY = {"doctor", "update", "--version", "-h", "--help"}
+LOCAL_ONLY = {"setup", "doctor", "update", "--version", "-h", "--help"}
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -524,16 +474,29 @@ def main(argv=None) -> int:
     s = sub.add_parser("import-lessons", help="seed wheels from Agents/Lessons.md (safe to rerun)")
     s.set_defaults(fn=cmd_import)
 
-    s = sub.add_parser("doctor", help="check the install: links, ledger, PATH, remote")
-    s.set_defaults(fn=cmd_doctor)
+    s = sub.add_parser("setup", help="add the skill to every agent found on this machine")
+    s.add_argument("--skills-dir", action="append", default=[], metavar="DIR",
+                   help="also add it to this agent skills folder (repeat as needed)")
+    s.add_argument("--remote", metavar="HOST", help="share the ledger kept on another machine (over ssh)")
+    s.add_argument("--local", action="store_true", help="keep the ledger on this machine")
+    s.add_argument("--vault", metavar="DIR", help="also write lessons and a board into this notes folder")
+    s.add_argument("--uninstall", action="store_true", help="remove the skill from your agents")
+    s.add_argument("--installer", help=argparse.SUPPRESS)
+    s.add_argument("--quiet", action="store_true")
+    s.set_defaults(fn=agents.setup)
 
-    s = sub.add_parser("update", help="git pull the wheel repo and relink")
-    s.set_defaults(fn=cmd_update)
+    s = sub.add_parser("doctor", help="check the install: skill copies, ledger, PATH, remote")
+    s.set_defaults(fn=agents.doctor)
+
+    s = sub.add_parser("update", help="upgrade wheel and refresh the skill copies")
+    s.set_defaults(fn=agents.update)
 
     s = sub.add_parser("render", help="rewrite Agents/Wheel.md")
     s.set_defaults(fn=cmd_render)
 
     a = p.parse_args(argv)
+    if a.cmd not in ("setup", "update"):
+        agents.refresh()
     return a.fn(a)
 
 
