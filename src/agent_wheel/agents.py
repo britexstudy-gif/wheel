@@ -215,6 +215,17 @@ def doctor(a) -> int:
     return 0 if ok else 1
 
 
+def safe_which(name: str) -> str | None:
+    """Find a program on PATH, never in the current folder (Windows searches it first)."""
+    cwd = Path.cwd().resolve()
+    dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep)
+            if d not in ("", ".") and Path(d).is_absolute() and Path(d).resolve() != cwd]
+    found = shutil.which(name, path=os.pathsep.join(dirs))
+    if not found or Path(found).resolve().is_relative_to(cwd):
+        return None
+    return found
+
+
 def update(a) -> int:
     how = read_conf().get("installer", "")
     src = os.environ.get("WHEEL_SOURCE", SOURCE)
@@ -222,14 +233,23 @@ def update(a) -> int:
     cmds = {
         "uv": ["uv", "tool", "install", "--force", src],
         "pipx": ["pipx", "install", "--force", src],
-        "brew": ["brew", "upgrade", "wheel"],
+        "brew": ["brew", "upgrade", "agent-wheel"],
         "venv": [str(venv_py), "-m", "pip", "install", "-q", "--upgrade", src],
     }
     if how not in cmds:
         print("Don't know how wheel was installed. Rerun the one-line installer from the README.", file=sys.stderr)
         return 1
-    r = subprocess.run(cmds[how])
+    cmd = cmds[how]
+    if how != "venv":
+        cmd[0] = safe_which(cmd[0]) or ""
+    if not cmd[0] or not Path(cmd[0]).is_file():
+        print(f"Can't find {how}. Rerun the one-line installer from the README.", file=sys.stderr)
+        return 1
+    r = subprocess.run(cmd)
     if r.returncode:
         return r.returncode
-    exe = shutil.which("wheel") or "wheel"
+    exe = safe_which("wheel")
+    if not exe:
+        print("Upgraded. Run `wheel setup` to refresh your agents.")
+        return 0
     return subprocess.run([exe, "setup", "--quiet"]).returncode

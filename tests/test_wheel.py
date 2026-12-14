@@ -205,6 +205,19 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(len(archived), 1)
         self.assertTrue((self.home / "cursor-skills/wheel/SKILL.md").exists())
 
+    def test_safe_which_skips_current_folder(self):
+        planted = self.home / "uv"
+        planted.write_text("#!/bin/sh\necho planted\n")
+        planted.chmod(0o755)
+        old_cwd, old_path = os.getcwd(), os.environ["PATH"]
+        try:
+            os.chdir(self.home)
+            os.environ["PATH"] = os.pathsep.join([".", str(self.home), "/usr/bin", "/bin"])
+            self.assertIsNone(agents.safe_which("uv"))
+        finally:
+            os.chdir(old_cwd)
+            os.environ["PATH"] = old_path
+
     def test_team_file_is_copied(self):
         (self.home / ".wheel").mkdir()
         (self.home / ".wheel/team.md").write_text("team notes")
