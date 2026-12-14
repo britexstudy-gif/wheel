@@ -4,7 +4,7 @@ class AgentWheel < Formula
   desc "Learning loop for any AI agent: each repeated mistake gets a stronger fix"
   homepage "https://github.com/britexstudy-gif/wheel"
   url "https://github.com/britexstudy-gif/wheel/archive/refs/tags/v0.4.0.tar.gz"
-  sha256 "SHA256_PLACEHOLDER"
+  sha256 "e875f5f22cefd590ff7cc72027fac5a15da62ad402f09a199d7cc287ef1e6eab"
   license "MIT"
   head "https://github.com/britexstudy-gif/wheel.git", branch: "main"
 
