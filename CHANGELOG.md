@@ -1,6 +1,19 @@
 # Changelog
 
 
+## 0.5.0 (2026-12-16)
+
+- **Context-lean by default:** `SKILL.md` trimmed by ~55% (generic boilerplate removed), `wheel guard` hides already-adapted wheels by default (`--all` shows them), caps output with `--budget` (default 900 chars) and `--limit 5`, filters generic filler words, and weights title/tag matches higher than body matches.
+- **Actually adapts:**
+  - `wheel adapt --verify "<cmd>"` runs a real verification command before marking a wheel adapted.
+  - `wheel adapt --promote <file>` writes/updates a concise 1-line rule into a managed `<!-- wheel:start -->` block in `AGENTS.md` / `CLAUDE.md` / rules files.
+  - `wheel spin --check "<cmd>"` + `wheel guard --run` support executable pre-task checks.
+  - `wheel spin -u / --user` fast-tracks direct user corrections past Notice so agents adapt immediately on hit 1.
+  - `wheel refine <id>` updates lessons/guards/proposals/checks or retires obsolete wheels without recording fake duplicate hits.
+  - `wheel merge <src> <dst>` combines duplicate wheels (and `spin` hints when a near-match exists).
+  - `wheel status --pending` and `wheel stats` (`adapt_rate`, `pending`, `active`) track whether wheels are actually getting fixed.
+- **Banner:** removed the two extra translucent circles around the wheel in `.github/assets/banner.svg`.
+
 ## 0.4.0 (2026-12-14)
 
 - One-line install: `curl ... | sh` on macOS and Linux, `irm ... | iex` on Windows, Homebrew, and pip, pipx or uv.

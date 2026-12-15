@@ -129,7 +129,7 @@ def setup(a) -> int:
         write_conf(skill_dirs="")
         say("☸ removed the skill from your agents. Your lessons and ledger were kept.")
         say("  To remove the command too: uv tool uninstall agent-wheel, pipx uninstall agent-wheel, "
-            "brew uninstall wheel, or delete ~/.wheel/venv")
+            "brew uninstall agent-wheel, or delete ~/.wheel/venv")
         return 0
 
     # the older skill this one replaced

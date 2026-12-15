@@ -165,9 +165,127 @@ class WheelTest(unittest.TestCase):
         os.environ["WHEEL_LEDGER"] = str(Path(self.tmp.name) / "l.json")
         try:
             self.spin()
+            _, out = self.spin("--lesson", "when X, do Y")
             self.assertTrue((Path(self.tmp.name) / "l.json").exists())
+            self.assertNotIn("obsidian_write", out)
         finally:
             os.environ.pop("WHEEL_LEDGER")
+
+    def test_refine_updates_without_extra_hit(self):
+        self.spin()
+        _, out = self.spin()
+        self.assertIn("wheel refine", out)
+        code, _ = run("refine", "npm-deps-half-installed", "--lesson", "run npm ls first", "--tags", "node,packages")
+        self.assertEqual(code, 0)
+        wh = self.ledger()["wheels"]["npm-deps-half-installed"]
+        self.assertEqual(wh["turn"], 2)
+        self.assertEqual(len(wh["hits"]), 2)
+        self.assertIn("node", wh["tags"])
+        # retire hides from guard, reopen brings it back
+        run("refine", "npm-deps-half-installed", "--retire")
+        _, out = run("guard", "npm")
+        self.assertIn("no guards match", out)
+        run("refine", "npm-deps-half-installed", "--reopen")
+        _, out = run("guard", "npm")
+        self.assertIn("run npm ls first", out)
+
+    def test_user_correction_fast_tracks_immediately(self):
+        _, out = run("spin", "wrong branch push", "--agent", "claude", "--evidence", "user stopped push to main",
+                     "-u", "--guard", "check git branch before pushing")
+        self.assertIn("turn 3/4", out)
+        _, out = run("guard", "git", "branch", "push")
+        self.assertIn("check git branch before pushing", out)
+
+    def test_guard_hides_adapted_filters_noise_and_respects_budget(self):
+        for extra in ([], ["--lesson", "run npm ls"], ["--guard", "check npm ls"], ["--proposal", "hook"]):
+            self.spin(*extra)
+        run("adapt", "npm-deps-half-installed", "--change", "pre-commit runs npm ls")
+        # hidden by default once adapted
+        _, out = run("guard", "npm")
+        self.assertIn("no guards match", out)
+        # shown when --all is passed
+        _, out = run("guard", "npm", "--all")
+        self.assertIn("FIXED:", out)
+        # noise words alone should not match unrelated wheels
+        self.spin(phen="cuda memory overflow", agent="claude")
+        self.spin("--guard", "lower batch size on cuda", phen="cuda memory overflow")
+        _, out = run("guard", "fix", "update", "check")
+        self.assertIn("no guards match", out)
+        # budget caps output size
+        for i in range(5):
+            run("spin", f"cuda issue {i}", "--agent", "claude", "--evidence", "e",
+                "-u", "--guard", f"cuda guard number {i} " + ("detail " * 15), "--new")
+        _, out = run("guard", "cuda", "--budget", "220")
+        self.assertIn("more;", out)
+        self.assertLess(len(out), 400)
+
+    def test_guard_run_executes_checks(self):
+        run("spin", "python env broken", "--agent", "claude", "--evidence", "bad venv",
+            "-u", "--guard", "verify python runs",
+            "--check", f'"{sys.executable}" -c "print(123)"')
+        code, out = run("guard", "python", "--run")
+        self.assertEqual(code, 0)
+        self.assertIn("[PASS]", out)
+
+        run("refine", "python-env-broken", "--check", f'"{sys.executable}" -c "import sys; sys.exit(2)"')
+        code, out = run("guard", "python", "--run")
+        self.assertEqual(code, 1)
+        self.assertIn("[FAIL]", out)
+
+    def test_adapt_verify_and_promote(self):
+        for extra in ([], ["--lesson", "always check npm ls"], ["--guard", "run npm ls first"], ["--proposal", "add check"]):
+            self.spin(*extra)
+        # failing verify refuses to adapt
+        code, _ = run("adapt", "npm-deps-half-installed", "--change", "added check",
+                      "--verify", f'"{sys.executable}" -c "import sys; sys.exit(1)"')
+        self.assertEqual(code, 1)
+        self.assertEqual(self.ledger()["wheels"]["npm-deps-half-installed"]["status"], "proposed")
+
+        # passing verify + promote writes managed block and preserves user text
+        rules = Path(self.tmp.name) / "AGENTS.md"
+        rules.write_text("# My Repo Rules\n\nKeep tests fast.\n")
+        code, out = run("adapt", "npm-deps-half-installed", "--change", "added check",
+                        "--verify", f'"{sys.executable}" -c "pass"',
+                        "--promote", str(rules))
+        self.assertEqual(code, 0)
+        self.assertIn("verified", out)
+        self.assertIn("promoted", out)
+        content = rules.read_text()
+        self.assertIn("# My Repo Rules", content)
+        self.assertIn("<!-- wheel:start -->", content)
+        self.assertIn("- [npm-deps-half-installed] run npm ls first", content)
+        # idempotent update on second promote
+        run("adapt", "npm-deps-half-installed", "--change", "refined check",
+            "--promote", str(rules), "--rule", "always run npm ls --depth=0")
+        content2 = rules.read_text()
+        self.assertEqual(content2.count("[npm-deps-half-installed]"), 1)
+        self.assertIn("always run npm ls --depth=0", content2)
+
+    def test_merge_consolidates_wheels(self):
+        self.spin(phen="npm deps half installed")
+        _, out = self.spin(phen="half installed node modules", agent="codex")
+        self.assertIn("similar:", out)
+        code, out = run("merge", "half-installed-node-modules", "npm-deps-half-installed")
+        self.assertEqual(code, 0)
+        self.assertIn("2 hits", out)
+        wheels = self.ledger()["wheels"]
+        self.assertEqual(len(wheels), 1)
+        self.assertEqual(wheels["npm-deps-half-installed"]["turn"], 2)
+
+    def test_status_pending_and_adapt_rate(self):
+        for extra in ([], ["--lesson", "L"], ["--guard", "G"], ["--proposal", "P"]):
+            self.spin(*extra)
+        _, out = run("status", "--pending")
+        self.assertIn("npm-deps-half-installed", out)
+        _, out = run("stats", "--json")
+        s = json.loads(out)
+        self.assertEqual(s["pending"], 1)
+        self.assertEqual(s["adapt_rate"], 0.0)
+        run("adapt", "npm-deps-half-installed", "--change", "real fix")
+        _, out = run("stats", "--json")
+        s = json.loads(out)
+        self.assertEqual(s["pending"], 0)
+        self.assertEqual(s["adapt_rate"], 1.0)
 
 
 class SetupTest(unittest.TestCase):

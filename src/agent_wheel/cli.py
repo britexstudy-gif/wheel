@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-"""wheel: a shared learning loop for AI agents.
+"""wheel: a shared, context-lean learning loop for AI agents.
 
-Works with any agent that can run a shell command. Every time an agent is hit by the same problem (a failure, a user correction,
-a slow or wasted step), it spins that problem's wheel. Each turn asks for a
-stronger response, until the agents are fully adapted to it:
+Works with any agent that can run a shell command. Each recurring problem turns
+its wheel toward a lasting fix:
 
-  turn 1  NOTICE   log what happened, with evidence
-  turn 2  LESSON   write a one-line "when X, do Y" lesson all agents read
-  turn 3  GUARD    add a concrete check that runs before matching tasks
-  turn 4  ADAPT    propose a permanent fix (script, skill or rule change)
-                   to the user; it is marked adapted only after their OK
+  turn 1  NOTICE   log what happened (or fast-track on user correction)
+  turn 2  LESSON   concise "when X, do Y" rule shown on matching tasks
+  turn 3  GUARD    concrete pre-task check (optionally runnable via --check)
+  turn 4  ADAPT    real fix (code, test, hook, config, or promoted rule),
+                   verified and marked adapted after user OK
 
 If an adapted problem hits again, its wheel is marked REGRESSED and drops back
-to turn 3: the old fix did not hold and needs a new one.
+to turn 3: the old fix did not hold and needs a better one.
 
-Standard library only. One JSON ledger, file-locked, so several agents can
-spin at once. It also renders a readable Agents/Wheel.md in the shared vault.
+Standard library only. One file-locked JSON ledger so many agents can share it.
 """
 from __future__ import annotations
 
@@ -25,7 +23,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,8 +39,19 @@ except ImportError:  # Windows
 
 FULL = 4
 STAGES = {1: "NOTICE", 2: "LESSON", 3: "GUARD", 4: "ADAPT"}
-STOP = set("a an the and or of to in on for with is was be it its at by as from this that when then do does did not no".split())
+STOP = set(
+    "a an the and or of to in on for with is was are were be been being it its at by as "
+    "from this that these those when then do does did not no yes if but so than too very "
+    "just also only still already again always never before after into about over under "
+    "out up down off all any some each every more most other same such can could will "
+    "would should may might must have has had get got make made use used using run ran "
+    "try tried need want help please how what which who where why your our their you we "
+    "they them fix fixed fixing check checking update updating add added adding change "
+    "changing work working task issue problem".split()
+)
 AGENT_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+PROMOTE_START = "<!-- wheel:start -->"
+PROMOTE_END = "<!-- wheel:end -->"
 
 
 def agent_name(v: str) -> str:
@@ -136,9 +144,22 @@ def locked_ledger(write: bool = True):
 # ---------- matching ----------
 
 def stem(w: str) -> str:
-    for suf in ("ing", "ed", "es", "s"):
-        if len(w) > len(suf) + 3 and w.endswith(suf):
-            return w[: -len(suf)]
+    if len(w) > 5 and w.endswith("ies"):
+        return w[:-3] + "y"
+    if len(w) > 5 and w.endswith("ing"):
+        base = w[:-3]
+        if len(base) > 2 and base[-1] == base[-2] and base[-1] in "bdgmnprt":
+            base = base[:-1]
+        return base
+    if len(w) > 4 and w.endswith("ed"):
+        base = w[:-2]
+        if len(base) > 2 and base[-1] == base[-2] and base[-1] in "bdgmnprt":
+            base = base[:-1]
+        return base
+    if len(w) > 4 and w.endswith("es") and w[-3] in "sxzho":
+        return w[:-2]
+    if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+        return w[:-1]
     return w
 
 
@@ -159,6 +180,8 @@ def scrub(text: str | None) -> str | None:
 
 def slug(text: str) -> str:
     words = [w for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in STOP][:6]
+    if not words:
+        words = re.findall(r"[a-z0-9]+", text.lower())[:6]
     return "-".join(words) or "unnamed"
 
 
@@ -178,11 +201,26 @@ def find(data: dict, phenomenon: str, threshold: float = 0.5):
         return s, 1.0
     best, score = None, 0.0
     for wid, wh in w.items():
-        sc = max(similarity(phenomenon, wh["phenomenon"]),
-                 *(similarity(phenomenon, a) for a in wh.get("aliases", [])), 0.0)
+        if wh.get("status") == "retired":
+            continue
+        candidates = [wh["phenomenon"], *wh.get("aliases", [])]
+        if wh.get("tags"):
+            candidates.append(" ".join(wh["tags"]))
+        sc = max((similarity(phenomenon, c) for c in candidates), default=0.0)
         if sc > score:
             best, score = wid, sc
     return (best, score) if score >= threshold else (None, score)
+
+
+def near_match(data: dict, phenomenon: str, exclude: str, low: float = 0.3, high: float = 0.5) -> str | None:
+    best, score = None, 0.0
+    for wid, wh in data["wheels"].items():
+        if wid == exclude or wh.get("status") == "retired":
+            continue
+        sc = max((similarity(phenomenon, c) for c in [wh["phenomenon"], *wh.get("aliases", [])]), default=0.0)
+        if low <= sc < high and sc > score:
+            best, score = wid, sc
+    return best
 
 
 # ---------- helpers ----------
@@ -196,31 +234,103 @@ def dots(turn: int) -> str:
     return "●" * t + "○" * (FULL - t)
 
 
-def append_lesson(agent: str, lesson: str) -> str:
+def parse_tags(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return sorted({stem(w) for w in re.findall(r"[a-z0-9_-]+", raw.lower()) if w not in STOP and len(w) > 1})
+
+
+def append_lesson(agent: str, lesson: str) -> str | None:
     v = vault()
     if not v:
-        return "no vault found: write this lesson with obsidian_write instead"
+        return None
     f = v / "Agents" / "Lessons.md"
     f.parent.mkdir(parents=True, exist_ok=True)
     old = f.read_text() if f.exists() else "# Lessons all agents learned\n\n"
     if lesson.lower() in old.lower():
-        return "lesson already in Lessons.md"
+        return None
     line = f"- {today()} [{agent}] {lesson} (wheel)\n"
     if not old.endswith("\n"):
         old += "\n"
     f.write_text(old + line)
-    return "lesson appended to Agents/Lessons.md"
+    return "lesson -> Agents/Lessons.md"
+
+
+def run_shell_check(cmd: str, timeout: int = 30) -> tuple[bool, str]:
+    try:
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, f"timed out after {timeout}s"
+    except OSError as e:
+        return False, str(e)
+    out = (r.stderr or r.stdout or "").strip().splitlines()
+    tail = out[-1][:140] if out else ("ok" if r.returncode == 0 else f"exit {r.returncode}")
+    return r.returncode == 0, tail
+
+
+def promote_rule(path: Path, wid: str, text: str) -> Path:
+    """Write or update a single concise rule inside a managed wheel block."""
+    clean = " ".join(text.split())
+    entry = f"- [{wid}] {clean}"
+    path = path.expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = path.read_text() if path.exists() else ""
+
+    if PROMOTE_START in existing and PROMOTE_END in existing:
+        before, rest = existing.split(PROMOTE_START, 1)
+        block, after = rest.split(PROMOTE_END, 1)
+        lines = [ln for ln in block.splitlines() if ln.strip()]
+        prefix = f"- [{wid}] "
+        replaced = False
+        new_lines = []
+        for ln in lines:
+            if ln.startswith(prefix):
+                new_lines.append(entry)
+                replaced = True
+            else:
+                new_lines.append(ln)
+        if not replaced:
+            new_lines.append(entry)
+        body = "\n".join(new_lines)
+        updated = f"{before}{PROMOTE_START}\n{body}\n{PROMOTE_END}{after}"
+    else:
+        sep = "" if not existing else ("\n" if existing.endswith("\n") else "\n\n")
+        updated = f"{existing}{sep}{PROMOTE_START}\n{entry}\n{PROMOTE_END}\n"
+
+    path.write_text(updated)
+    return path
+
+
+def is_guard_active(wh: dict) -> bool:
+    if wh.get("status") in ("adapted", "retired"):
+        return False
+    return wh["turn"] >= 2 or bool(wh.get("guard") or wh.get("lesson"))
+
+
+def wheel_todo(wid: str, wh: dict) -> str | None:
+    t = wh["turn"]
+    if t >= 2 and not wh.get("lesson"):
+        return f'TODO: turn 2 needs --lesson; run: wheel refine {wid} --lesson "when X, do Y"'
+    if t >= 3 and not wh.get("guard"):
+        return f'TODO: turn 3 needs --guard; run: wheel refine {wid} --guard "check this first"'
+    if t >= FULL and not wh.get("proposal"):
+        return f'TODO: turn 4 needs --proposal; run: wheel refine {wid} --proposal "lasting fix"'
+    return None
 
 
 # ---------- commands ----------
 
 def cmd_spin(a) -> int:
     agent = a.agent.lower()
-    for f in ("phenomenon", "evidence", "lesson", "guard", "proposal"):
+    for f in ("phenomenon", "evidence", "lesson", "guard", "proposal", "check", "scope"):
         setattr(a, f, scrub(getattr(a, f)))
+    extra_tags = parse_tags(a.tags)
+    near = None
+
     with locked_ledger() as data:
         wid, score = (None, 0.0) if a.new else find(data, a.phenomenon)
-        if wid is None:
+        created = wid is None
+        if created:
             wid = slug(a.phenomenon)
             n = 2
             while wid in data["wheels"]:
@@ -229,13 +339,25 @@ def cmd_spin(a) -> int:
             data["wheels"][wid] = {
                 "phenomenon": a.phenomenon, "aliases": [], "turn": 0,
                 "status": "spinning", "created": today(), "hits": [],
-                "lesson": None, "guard": None, "proposal": None, "adaptation": None,
-                "tags": sorted(tokens(a.phenomenon)),
+                "lesson": None, "guard": None, "proposal": None, "check": None,
+                "adaptation": None, "scope": a.scope or None,
+                "tags": sorted(tokens(a.phenomenon) | set(extra_tags)),
             }
+            near = near_match(data, a.phenomenon, exclude=wid)
+
         wh = data["wheels"][wid]
         if a.phenomenon != wh["phenomenon"] and a.phenomenon not in wh["aliases"]:
             wh["aliases"].append(a.phenomenon)
-        wh["hits"].append({"date": today(), "agent": agent, "evidence": a.evidence})
+        if extra_tags:
+            wh["tags"] = sorted(set(wh.get("tags", [])) | set(extra_tags))
+        if a.scope:
+            wh["scope"] = a.scope
+
+        hit = {"date": today(), "agent": agent, "evidence": a.evidence}
+        if a.user:
+            hit["user"] = True
+        wh["hits"].append(hit)
+        wh["last_hit"] = today()
 
         notes = []
         if wh["status"] == "adapted":
@@ -243,11 +365,12 @@ def cmd_spin(a) -> int:
             wh["turn"] = 3
             wh.setdefault("failed_fixes", []).append(wh["adaptation"])
             wh["proposal"] = None
-            notes.append("REGRESSED: this was adapted, but it hit again. The fix "
-                         f"'{wh['adaptation']}' did not hold. Find out why, then improve "
-                         "the guard or propose a new fix.")
+            notes.append(f"REGRESSED: prior fix {wh['adaptation']!r} did not hold. Tighten the guard or propose a stronger fix.")
         else:
-            wh["turn"] = min(wh["turn"] + 1, FULL)
+            step = 1
+            if wh["turn"] == 0 and a.user:
+                step = 3 if a.guard else 2
+            wh["turn"] = min(wh["turn"] + step, FULL)
 
         t = wh["turn"]
         if a.lesson:
@@ -256,25 +379,27 @@ def cmd_spin(a) -> int:
             wh["guard"] = a.guard
         if a.proposal:
             wh["proposal"] = a.proposal
+        if a.check:
+            wh["check"] = a.check
 
-        need = None
-        if t >= 2 and wh["lesson"] is None:
-            need = 'turn 2 needs --lesson "when X, do Y (why: Z)"'
-        elif t >= 3 and wh["guard"] is None:
-            need = 'turn 3 needs --guard "a check to run before matching tasks"'
-        elif t >= FULL and wh["proposal"] is None:
-            need = 'turn 4 needs --proposal "the permanent fix to ask the user about"'
-        if need:
-            notes.append("TODO: spin again with the same phenomenon and " + need)
+        todo = wheel_todo(wid, wh)
+        if todo:
+            notes.append(todo)
 
         if t >= 2 and wh["lesson"] and not wh.get("lesson_written"):
-            notes.append(append_lesson(agent, wh["lesson"]))
+            msg = append_lesson(agent, wh["lesson"])
+            if msg:
+                notes.append(msg)
             wh["lesson_written"] = True
+
         if t >= FULL and wh["proposal"]:
             wh["status"] = "proposed"
-            notes.append("FULL TURN: ask the user to approve this fix: "
-                         f"{wh['proposal']!r}. After a yes and once it is done, run "
-                         f"`wheel adapt {wid} --change \"what you did\"`.")
+            notes.append(
+                f"FULL TURN: ask user to OK fix: {wh['proposal']!r}. "
+                f"Then apply & run: wheel adapt {wid} --change \"...\""
+            )
+        if near:
+            notes.append(f"similar: {near} (merge: wheel merge {wid} {near})")
 
     matched = f" (matched {score:.0%})" if 0 < score < 1 else ""
     print(f"☸ {wid}{matched}  turn {t}/{FULL} {dots(t)}  {STAGES[min(t, FULL)]}  [{wh['status']}]")
@@ -283,44 +408,249 @@ def cmd_spin(a) -> int:
     return 0
 
 
+def cmd_refine(a) -> int:
+    """Update a wheel's lesson/guard/proposal/check/tags or retire it without recording a fake hit."""
+    for f in ("lesson", "guard", "proposal", "check", "scope"):
+        setattr(a, f, scrub(getattr(a, f)))
+    extra_tags = parse_tags(a.tags)
+    notes = []
+
+    with locked_ledger() as data:
+        wid, _ = find(data, a.id)
+        if not wid:
+            # Also check retired wheels by exact id when reopening
+            if a.id in data["wheels"]:
+                wid = a.id
+            else:
+                print(f"no wheel matches {a.id!r}", file=sys.stderr)
+                return 1
+        wh = data["wheels"][wid]
+        if a.lesson:
+            wh["lesson"] = a.lesson
+        if a.guard:
+            wh["guard"] = a.guard
+        if a.proposal:
+            wh["proposal"] = a.proposal
+        if a.check is not None:
+            wh["check"] = a.check or None
+        if a.scope is not None:
+            wh["scope"] = a.scope or None
+        if extra_tags:
+            wh["tags"] = sorted(set(wh.get("tags", [])) | set(extra_tags))
+        if a.retire:
+            wh["status"] = "retired"
+            notes.append("retired (hidden from guards)")
+        elif a.reopen and wh["status"] == "retired":
+            wh["status"] = "spinning"
+            notes.append("reopened")
+
+        if wh["turn"] >= 2 and wh.get("lesson") and not wh.get("lesson_written"):
+            agent = wh["hits"][-1]["agent"] if wh["hits"] else "agent"
+            msg = append_lesson(agent, wh["lesson"])
+            if msg:
+                notes.append(msg)
+            wh["lesson_written"] = True
+
+        if wh["turn"] >= FULL and wh.get("proposal") and wh["status"] not in ("adapted", "retired"):
+            wh["status"] = "proposed"
+            notes.append(
+                f"FULL TURN: ask user to OK fix: {wh['proposal']!r}. "
+                f"Then apply & run: wheel adapt {wid} --change \"...\""
+            )
+
+    print(f"☸ {wid}  turn {wh['turn']}/{FULL} {dots(wh['turn'])}  [{wh['status']}] updated")
+    for n in notes:
+        print("  " + n)
+    return 0
+
+
+def cmd_merge(a) -> int:
+    """Merge duplicate wheel src into dst so hits converge toward adaptation."""
+    with locked_ledger() as data:
+        src_id, _ = find(data, a.src)
+        dst_id, _ = find(data, a.dst)
+        if not src_id:
+            print(f"no wheel matches {a.src!r}", file=sys.stderr)
+            return 1
+        if not dst_id:
+            print(f"no wheel matches {a.dst!r}", file=sys.stderr)
+            return 1
+        if src_id == dst_id:
+            print("source and target are the same wheel", file=sys.stderr)
+            return 1
+
+        src = data["wheels"][src_id]
+        dst = data["wheels"][dst_id]
+
+        aliases = list(dst.get("aliases", []))
+        for cand in [src["phenomenon"], *src.get("aliases", [])]:
+            if cand != dst["phenomenon"] and cand not in aliases:
+                aliases.append(cand)
+        dst["aliases"] = aliases
+        dst["hits"] = sorted(dst["hits"] + src["hits"], key=lambda h: h.get("date", ""))
+        dst["tags"] = sorted(set(dst.get("tags", [])) | set(src.get("tags", [])) | tokens(src["phenomenon"]))
+        dst["last_hit"] = max(dst.get("last_hit", ""), src.get("last_hit", ""), dst["hits"][-1]["date"] if dst["hits"] else "")
+
+        for field in ("lesson", "guard", "proposal", "check", "scope"):
+            if not dst.get(field) and src.get(field):
+                dst[field] = src[field]
+        if src.get("failed_fixes"):
+            dst.setdefault("failed_fixes", []).extend(src["failed_fixes"])
+
+        if dst["status"] == "regressed" or src["status"] == "regressed":
+            dst["status"] = "regressed"
+            dst["turn"] = 3
+        elif dst["status"] != "adapted":
+            dst["turn"] = min(max(dst["turn"], src["turn"], len(dst["hits"])), FULL)
+            if dst["turn"] >= FULL and dst.get("proposal"):
+                dst["status"] = "proposed"
+
+        del data["wheels"][src_id]
+        todo = wheel_todo(dst_id, dst)
+
+    print(f"☸ merged {src_id} -> {dst_id}  turn {dst['turn']}/{FULL} {dots(dst['turn'])}  [{dst['status']}] ({len(dst['hits'])} hits)")
+    if todo:
+        print("  " + todo)
+    return 0
+
+
 def cmd_adapt(a) -> int:
+    change = scrub(a.change)
+    check = scrub(a.check) if a.check else None
+    rule_override = scrub(a.rule) if a.rule else None
+
+    with locked_ledger(write=False) as data:
+        wid, _ = find(data, a.id)
+        if not wid:
+            print(f"no wheel matches {a.id!r}", file=sys.stderr)
+            return 1
+
+    if a.verify:
+        ok, detail = run_shell_check(a.verify, timeout=60)
+        if not ok:
+            print(f"☸ {wid}  VERIFY FAILED ({detail}) — not marked adapted", file=sys.stderr)
+            return 1
+
+    promoted_path = None
     with locked_ledger() as data:
         wid, _ = find(data, a.id)
         if not wid:
             print(f"no wheel matches {a.id!r}", file=sys.stderr)
             return 1
         wh = data["wheels"][wid]
-        wh.update(turn=FULL, status="adapted", adaptation=a.change, adapted=today())
-    print(f"☸ {wid}  {dots(FULL)}  ADAPTED: {a.change}")
+        wh.update(turn=FULL, status="adapted", adaptation=change, adapted=today())
+        if check:
+            wh["check"] = check
+        if a.verify:
+            wh["verified_by"] = scrub(a.verify)
+        if a.promote:
+            rule_text = rule_override or wh.get("guard") or wh.get("lesson") or change
+            promoted_path = promote_rule(Path(a.promote), wid, rule_text)
+            wh["promoted_to"] = str(promoted_path)
+
+    extra = []
+    if a.verify:
+        extra.append("verified")
+    if promoted_path:
+        extra.append(f"promoted -> {promoted_path}")
+    suffix = f" ({', '.join(extra)})" if extra else ""
+    print(f"☸ {wid}  {dots(FULL)}  ADAPTED: {change}{suffix}")
     return 0
 
 
 def cmd_guard(a) -> int:
     query = " ".join(a.keywords)
+    qt = tokens(query)
+    if query and not qt:
+        qt = {stem(w) for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 1}
+    scope = (a.scope or "").strip().lower()
+
     with locked_ledger(write=False) as data:
         rows = []
         for wid, wh in data["wheels"].items():
-            if wh["turn"] < 2:
+            if wh.get("status") == "retired":
                 continue
-            text = " ".join([wh["phenomenon"], *wh.get("aliases", []),
-                             wh.get("lesson") or "", wh.get("guard") or ""])
-            score = 1.0 if not query else len(tokens(query) & tokens(text)) / max(len(tokens(query)), 1)
-            if score > 0:
-                rows.append((score, wh["turn"], wid, wh))
+            if wh.get("status") == "adapted" and not a.all:
+                continue
+            if not a.all and not is_guard_active(wh):
+                continue
+
+            status_boost = {"regressed": 0.5, "proposed": 0.25}.get(wh["status"], 0.0)
+            if not qt:
+                score = 1.0 + status_boost
+            else:
+                title_toks = tokens(" ".join([wh["phenomenon"], *wh.get("aliases", []), *wh.get("tags", [])]))
+                body_toks = tokens(" ".join([wh.get("guard") or "", wh.get("lesson") or "", wh.get("proposal") or ""]))
+                title_hits = len(qt & title_toks)
+                body_hits = len(qt & (body_toks - title_toks))
+                if title_hits == 0 and body_hits == 0:
+                    continue
+                if len(qt) >= 3 and title_hits == 0 and body_hits < 2:
+                    continue
+                score = (title_hits * 1.5 + body_hits * 0.75) / len(qt) + status_boost
+            if scope and (wh.get("scope") or "").lower() == scope:
+                score += 0.2
+            rows.append((score, wh["turn"], len(wh["hits"]), wid, wh))
+
     if not rows:
-        print("☸ no guards match. Go ahead.")
+        print("☸ no guards match.")
         return 0
-    rows.sort(key=lambda r: (-r[0], -r[1]))
-    print("☸ guards for this task (check each before you start):")
-    for _, _, wid, wh in rows[: a.limit]:
-        flag = " REGRESSED" if wh["status"] == "regressed" else ""
-        text = wh.get('guard') or wh.get('lesson') or ""
-        if not a.full and len(text) > 220:
-            text = text[:217].rstrip() + "..."
-        print(f"- [{wid}]{flag} {text}")
-        if wh.get("adaptation"):
-            print(f"    fixed by: {wh['adaptation']}")
-    return 0
+
+    rows.sort(key=lambda r: (-r[0], -r[1], -r[2]))
+    selected = rows[: a.limit]
+    budget = 0 if a.full else a.budget
+    max_len = 0 if a.full else 160
+
+    lines = ["☸ guards:"]
+    used = len(lines[0])
+    shown = []
+    omitted = 0
+
+    for _, _, _, wid, wh in selected:
+        if wh["status"] == "regressed":
+            tag = " REGRESSED:"
+            text = wh.get("guard") or wh.get("lesson") or wh["phenomenon"]
+        elif wh["status"] == "proposed":
+            tag = " ADAPT:"
+            text = wh.get("proposal") or wh.get("guard") or wh.get("lesson") or ""
+        elif wh["status"] == "adapted":
+            tag = " FIXED:"
+            text = wh.get("adaptation") or wh.get("guard") or wh.get("lesson") or ""
+        else:
+            tag = ""
+            text = wh.get("guard") or wh.get("lesson") or ""
+
+        if max_len and len(text) > max_len:
+            text = text[: max_len - 3].rstrip() + "..."
+        line = f"- [{wid}]{tag} {text}"
+        if wh.get("check") and not a.run:
+            chk = f" | check: `{wh['check']}`"
+            if not max_len or len(line) + len(chk) <= max_len + 60:
+                line += chk
+
+        if budget and shown and used + len(line) + 1 > budget:
+            omitted += 1
+            continue
+        lines.append(line)
+        used += len(line) + 1
+        shown.append((wid, wh))
+
+    extra_omitted = max(len(rows) - len(selected), 0) + omitted
+    if extra_omitted:
+        lines.append(f"  (+{extra_omitted} more; narrow keywords or pass --full)")
+    print("\n".join(lines))
+
+    rc = 0
+    if a.run:
+        for wid, wh in shown:
+            cmd = wh.get("check")
+            if not cmd:
+                continue
+            ok, detail = run_shell_check(cmd)
+            print(f"  [{'PASS' if ok else 'FAIL'}] {wid}: {detail}")
+            if not ok:
+                rc = 1
+    return rc
 
 
 def cmd_status(a) -> int:
@@ -329,31 +659,57 @@ def cmd_status(a) -> int:
     if not w:
         print("☸ the wheel has not turned yet.")
         return 0
-    order = {"regressed": 0, "proposed": 1, "spinning": 2, "adapted": 3}
+    order = {"regressed": 0, "proposed": 1, "spinning": 2, "adapted": 3, "retired": 4}
+    shown = 0
     for wid, wh in sorted(w.items(), key=lambda kv: (order.get(kv[1]["status"], 9), -kv[1]["turn"])):
-        if a.open and wh["status"] == "adapted":
+        if a.pending and wh["status"] not in ("regressed", "proposed"):
+            continue
+        if a.open and wh["status"] in ("adapted", "retired"):
+            continue
+        if not a.all and wh["status"] == "retired":
             continue
         print(f"{dots(wh['turn'])} {wh['status']:<9} {len(wh['hits']):>3} hits  {wid}")
+        shown += 1
+    if not shown:
+        print("☸ none.")
     return 0
 
 
 def stats(data: dict) -> dict:
-    w = data["wheels"].values()
+    w = list(data["wheels"].values())
     hits = sum(len(x["hits"]) for x in w)
     adapted = sum(1 for x in w if x["status"] == "adapted")
     regressed = sum(1 for x in w if x["status"] == "regressed")
+    pending = sum(1 for x in w if x["status"] in ("proposed", "regressed"))
+    retired = sum(1 for x in w if x["status"] == "retired")
+    active = sum(1 for x in w if is_guard_active(x))
     repeat = sum(max(len(x["hits"]) - 1, 0) for x in w)
-    return {"wheels": len(data["wheels"]), "hits": hits, "adapted": adapted,
-            "regressed": regressed, "repeat_hits": repeat,
-            "repeat_rate": round(repeat / hits, 3) if hits else 0.0}
+    recurring = sum(1 for x in w if len(x["hits"]) >= 2 and x["status"] != "retired")
+    return {
+        "wheels": len(w),
+        "hits": hits,
+        "adapted": adapted,
+        "regressed": regressed,
+        "pending": pending,
+        "active": active,
+        "retired": retired,
+        "repeat_hits": repeat,
+        "repeat_rate": round(repeat / hits, 3) if hits else 0.0,
+        "adapt_rate": round(adapted / recurring, 3) if recurring else 0.0,
+    }
 
 
 def cmd_stats(a) -> int:
     with locked_ledger(write=False) as data:
         s = stats(data)
-    print(json.dumps(s, indent=1) if a.json else
-          f"☸ {s['wheels']} wheels, {s['hits']} hits, {s['adapted']} adapted, "
-          f"{s['regressed']} regressed, repeat rate {s['repeat_rate']:.0%} (lower is better)")
+    if a.json:
+        print(json.dumps(s, indent=1))
+    else:
+        print(
+            f"☸ {s['wheels']} wheels ({s['active']} active, {s['pending']} need adapt, "
+            f"{s['adapted']} adapted, {s['regressed']} regressed) · "
+            f"{s['hits']} hits · repeat {s['repeat_rate']:.0%} · adapt {s['adapt_rate']:.0%}"
+        )
     return 0
 
 
@@ -384,9 +740,10 @@ def cmd_import(a) -> int:
                 wid, n = f"{slug(name)}-{n}", n + 1
             data["wheels"][wid] = {
                 "phenomenon": name, "aliases": [], "turn": 2, "status": "spinning",
-                "created": date, "hits": [{"date": date, "agent": agent, "evidence": "imported from Lessons.md"}],
+                "created": date, "last_hit": date,
+                "hits": [{"date": date, "agent": agent, "evidence": "imported from Lessons.md"}],
                 "lesson": lesson, "lesson_written": True, "guard": None, "proposal": None,
-                "adaptation": None, "tags": sorted(tokens(name)),
+                "check": None, "adaptation": None, "scope": None, "tags": sorted(tokens(name)),
             }
             known.add(lesson.lower())
             added += 1
@@ -406,14 +763,19 @@ def render(data: dict) -> str | None:
     if not v:
         return None
     s = stats(data)
-    lines = ["# The Wheel", "",
-             "Written by `wheel` (do not edit by hand). Each problem that hits the agents again turns its "
-             "wheel: notice, lesson, guard, adapt. Run `wheel guard <task words>` before a task.", "",
-             f"**{s['wheels']}** wheels · **{s['hits']}** hits · **{s['adapted']}** adapted · "
-             f"**{s['regressed']}** regressed · repeat rate **{s['repeat_rate']:.0%}**", "",
-             "| Turn | Status | Problem | Guard / lesson | Hits |", "|---|---|---|---|---|"]
-    order = {"regressed": 0, "proposed": 1, "spinning": 2, "adapted": 3}
+    lines = [
+        "# The Wheel", "",
+        "Written by `wheel` (do not edit by hand). Each recurring problem turns its "
+        "wheel: notice, lesson, guard, adapt. Run `wheel guard <task words>` before a task.", "",
+        f"**{s['wheels']}** wheels · **{s['active']}** active · **{s['pending']}** need adapt · "
+        f"**{s['adapted']}** adapted · **{s['regressed']}** regressed · "
+        f"repeat **{s['repeat_rate']:.0%}** · adapt **{s['adapt_rate']:.0%}**", "",
+        "| Turn | Status | Problem | Guard / fix | Hits |", "|---|---|---|---|---|",
+    ]
+    order = {"regressed": 0, "proposed": 1, "spinning": 2, "adapted": 3, "retired": 4}
     for wid, wh in sorted(data["wheels"].items(), key=lambda kv: (order.get(kv[1]["status"], 9), -kv[1]["turn"])):
+        if wh.get("status") == "retired":
+            continue
         g = (wh.get("adaptation") and f"fixed: {wh['adaptation']}") or wh.get("guard") or wh.get("lesson") or ""
         cell = lambda x: str(x).replace("|", "\\|").replace("\n", " ")
         lines.append(f"| {dots(wh['turn'])} | {wh['status']} | {cell(wh['phenomenon'])} | {cell(g)} | {len(wh['hits'])} |")
@@ -432,6 +794,7 @@ def forward(argv: list[str], host: str) -> int:
 
 LOCAL_ONLY = {"setup", "doctor", "update", "--version", "-h", "--help"}
 
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     host = remote_host()
@@ -446,28 +809,59 @@ def main(argv=None) -> int:
     s.add_argument("phenomenon", help="short name of the problem, e.g. 'npm deps half installed'")
     s.add_argument("--agent", required=True, type=agent_name, help="your name: claude, codex, cursor, ...")
     s.add_argument("--evidence", required=True, help="what happened, one line")
-    s.add_argument("--lesson", help="when X, do Y (why: Z)")
+    s.add_argument("--lesson", help="when X, do Y")
     s.add_argument("--guard", help="a check to run before matching tasks")
     s.add_argument("--proposal", help="the permanent fix to ask the user about")
+    s.add_argument("--check", help="optional shell command to verify the guard")
+    s.add_argument("--tags", help="comma-separated extra keywords for matching")
+    s.add_argument("--scope", help="optional project/repo scope name")
+    s.add_argument("-u", "--user", action="store_true", help="user correction: fast-track past notice")
     s.add_argument("--new", action="store_true", help="never merge into an existing wheel")
     s.set_defaults(fn=cmd_spin)
 
-    s = sub.add_parser("adapt", help="mark a wheel fully adapted (only after the user approved the fix)")
+    s = sub.add_parser("refine", help="update a wheel's rule, guard, check or status without adding a hit")
     s.add_argument("id")
-    s.add_argument("--change", required=True, help="what was changed")
+    s.add_argument("--lesson", help="when X, do Y")
+    s.add_argument("--guard", help="a check to run before matching tasks")
+    s.add_argument("--proposal", help="the permanent fix to ask the user about")
+    s.add_argument("--check", help="shell command for `wheel guard --run` (empty clears)")
+    s.add_argument("--tags", help="comma-separated extra keywords")
+    s.add_argument("--scope", help="project/repo scope name (empty clears)")
+    s.add_argument("--retire", action="store_true", help="hide an obsolete wheel from guards")
+    s.add_argument("--reopen", action="store_true", help="bring back a retired wheel")
+    s.set_defaults(fn=cmd_refine)
+
+    s = sub.add_parser("merge", help="combine two duplicate wheels into one")
+    s.add_argument("src", help="wheel id to merge from (removed)")
+    s.add_argument("dst", help="wheel id to keep")
+    s.set_defaults(fn=cmd_merge)
+
+    s = sub.add_parser("adapt", help="mark a wheel adapted after user OK (optionally verify & promote)")
+    s.add_argument("id")
+    s.add_argument("--change", required=True, help="what real change was made")
+    s.add_argument("--verify", help="shell command that must pass before marking adapted")
+    s.add_argument("--check", help="recurring shell check to catch regressions")
+    s.add_argument("--promote", metavar="FILE", help="write a 1-line rule into FILE (e.g. AGENTS.md)")
+    s.add_argument("--rule", help="override rule text written by --promote")
     s.set_defaults(fn=cmd_adapt)
 
-    s = sub.add_parser("guard", help="before a task: show guards that match its words")
+    s = sub.add_parser("guard", help="before a task: show active guards that match its words")
     s.add_argument("keywords", nargs="*")
-    s.add_argument("--limit", type=int, default=8)
-    s.add_argument("--full", action="store_true", help="do not shorten long lessons")
+    s.add_argument("--limit", type=int, default=5)
+    s.add_argument("--budget", type=int, default=900, help="max output chars (0 = unlimited)")
+    s.add_argument("--scope", help="boost guards matching this project/repo")
+    s.add_argument("--all", action="store_true", help="also show already-adapted wheels")
+    s.add_argument("--run", action="store_true", help="execute attached --check commands")
+    s.add_argument("--full", action="store_true", help="do not shorten lines or cap output")
     s.set_defaults(fn=cmd_guard)
 
     s = sub.add_parser("status", help="list wheels")
-    s.add_argument("--open", action="store_true", help="hide adapted wheels")
+    s.add_argument("--open", action="store_true", help="hide adapted and retired wheels")
+    s.add_argument("--pending", action="store_true", help="show only wheels waiting for adaptation")
+    s.add_argument("--all", action="store_true", help="include retired wheels")
     s.set_defaults(fn=cmd_status)
 
-    s = sub.add_parser("stats", help="is the loop working? repeat rate should fall")
+    s = sub.add_parser("stats", help="is the loop working? repeat rate should fall, adapt rate rise")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_stats)
 

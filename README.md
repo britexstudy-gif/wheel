@@ -20,20 +20,22 @@ Antigravity, OpenCode, Hermes, your own scripts. Several agents can share one wh
 ## How it works
 
 ```
-1st time   NOTICE   write down what happened
+1st time   NOTICE   log what happened (add -u on a user correction to activate right away)
 2nd time   LESSON   a short rule: "when X, do Y"
-3rd time   GUARD    a check every agent sees before a similar task
-4th time   FIX      the agent asks you for a lasting fix (a script, a test, a setting)
+3rd time   GUARD    a pre-task check (optionally runnable with --check)
+4th time   ADAPT    a real fix (test, script, config, or rule promoted via --promote), verified before closing
 again?     REGRESSED: the fix did not hold, back to GUARD
 ```
 
 For example:
 
 ```bash
-$ wheel guard fix the npm build
-☸ guards for this task (check each before you start):
-- [npm-deps-half-installed] run npm ls --depth=0 before trusting node_modules
+$ wheel guard npm build
+☸ guards:
+- [npm-deps-half-installed] run npm ls --depth=0 before trusting node_modules | check: `npm ls --depth=0`
 ```
+
+Guards are **context-lean**: already-adapted wheels stay out of the way (unless they regress or you pass `--all`), generic filler words are filtered out, and output stays within a tight character budget.
 
 ## Install
 
@@ -83,11 +85,13 @@ On Windows, set them first: `$env:WHEEL_ARGS="--remote my-server"`.
 
 | Command | What it does |
 |---|---|
-| `wheel guard <task words>` | before a task: the checks that match it |
-| `wheel spin "<problem>" --agent <name> --evidence "<what happened>"` | after a mistake: turn its wheel |
-| `wheel adapt <id> --change "<what changed>"` | mark a problem fixed (after you approved the fix) |
-| `wheel status` | every wheel and how far it has turned |
-| `wheel stats` | is it working? the repeat rate should go down |
+| `wheel guard <task words> [--run]` | before a task: active guards that match it (`--run` executes attached checks) |
+| `wheel spin "<problem>" --agent <name> --evidence "<what happened>" [-u]` | after a mistake: turn its wheel (`-u` fast-tracks user corrections) |
+| `wheel refine <id> [--lesson\|--guard\|--proposal\|--check\|--retire]` | update or retire a wheel without adding a fake hit |
+| `wheel merge <src> <dst>` | combine duplicate wheels so repeats converge to a fix |
+| `wheel adapt <id> --change "<what changed>" [--verify "<cmd>"] [--promote FILE]` | verify and close a lasting fix (and optionally promote a 1-line rule into `AGENTS.md`/`CLAUDE.md`) |
+| `wheel status [--open\|--pending]` | every wheel, or only those waiting for adaptation |
+| `wheel stats` | is it working? repeat rate should fall, adapt rate should rise |
 | `wheel import-lessons` | turn an existing `Lessons.md` into wheels |
 
 ## Safe by design
