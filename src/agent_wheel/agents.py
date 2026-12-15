@@ -5,6 +5,7 @@ so setup only ever replaces or removes its own copies.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -17,6 +18,9 @@ from . import __version__
 SOURCE = "git+https://github.com/britexstudy-gif/wheel"
 MARKER = ".agent-wheel"
 SKILL_SRC = Path(__file__).resolve().parent / "skill"
+GIT_HOOK_START = "# wheel-hook:start"
+GIT_HOOK_END = "# wheel-hook:end"
+GIT_HOOK_BODY = f"{GIT_HOOK_START}\nif command -v wheel >/dev/null 2>&1; then wheel hook pre-commit || exit 1; fi\n{GIT_HOOK_END}"
 
 # agent: (folder that proves the agent is installed, its skills folder). "shared" is always set up.
 AGENT_DIRS = {
@@ -104,6 +108,152 @@ def refresh() -> None:
         pass
 
 
+# ---------- hooks (Claude Code + git pre-commit) ----------
+
+def _entry_has_wheel_cmd(entry: dict, cmd: str | None = None) -> bool:
+    for h in entry.get("hooks", []):
+        c = h.get("command", "")
+        if cmd:
+            if c == cmd:
+                return True
+        elif c.startswith("wheel hook "):
+            return True
+    return False
+
+
+def has_claude_hooks(home: Path | None = None) -> bool:
+    p = (home or Path.home()) / ".claude" / "settings.json"
+    if not p.exists():
+        return False
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    hooks = data.get("hooks", {})
+    return any(_entry_has_wheel_cmd(e) for entries in hooks.values() if isinstance(entries, list) for e in entries if isinstance(e, dict))
+
+
+def install_claude_hooks(home: Path | None = None) -> tuple[bool, str]:
+    h = home or Path.home()
+    claude_dir = h / ".claude"
+    if not claude_dir.is_dir():
+        return False, "claude not found (~/.claude missing)"
+    p = claude_dir / "settings.json"
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            return False, f"could not parse {p}: {e}"
+    else:
+        data = {}
+    hooks = data.setdefault("hooks", {})
+
+    wanted = [
+        ("UserPromptSubmit", {"hooks": [{"type": "command", "command": "wheel hook prompt"}]}, "wheel hook prompt"),
+        ("PostToolUse", {"matcher": "Bash", "hooks": [{"type": "command", "command": "wheel hook post-tool"}]}, "wheel hook post-tool"),
+    ]
+    for event, entry, cmd in wanted:
+        entries = hooks.setdefault(event, [])
+        if not any(isinstance(e, dict) and _entry_has_wheel_cmd(e, cmd) for e in entries):
+            entries.append(entry)
+
+    p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return True, str(p)
+
+
+def remove_claude_hooks(home: Path | None = None) -> bool:
+    p = (home or Path.home()) / ".claude" / "settings.json"
+    if not p.exists():
+        return False
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    changed = False
+    for event in list(hooks.keys()):
+        entries = hooks[event]
+        if not isinstance(entries, list):
+            continue
+        kept = []
+        for e in entries:
+            if isinstance(e, dict) and isinstance(e.get("hooks"), list):
+                new_inner = [x for x in e["hooks"] if not (isinstance(x, dict) and str(x.get("command", "")).startswith("wheel hook "))]
+                if len(new_inner) != len(e["hooks"]):
+                    changed = True
+                if new_inner:
+                    e = dict(e, hooks=new_inner)
+                    kept.append(e)
+            else:
+                kept.append(e)
+        if kept:
+            hooks[event] = kept
+        else:
+            del hooks[event]
+    if changed:
+        if not hooks:
+            data.pop("hooks", None)
+        p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return changed
+
+
+def _find_git_hooks_dir(start: Path | None = None) -> Path | None:
+    try:
+        cur = (start or Path.cwd()).resolve()
+    except OSError:
+        return None
+    for p in (cur, *cur.parents):
+        g = p / ".git"
+        if g.is_dir():
+            return g / "hooks"
+    return None
+
+
+def install_git_hook(start: Path | None = None) -> tuple[bool, str]:
+    hdir = _find_git_hooks_dir(start)
+    if not hdir:
+        return False, "not inside a git repository"
+    hdir.mkdir(parents=True, exist_ok=True)
+    hook = hdir / "pre-commit"
+    if hook.exists():
+        text = hook.read_text(encoding="utf-8")
+        if GIT_HOOK_START in text and GIT_HOOK_END in text:
+            before, rest = text.split(GIT_HOOK_START, 1)
+            _, after = rest.split(GIT_HOOK_END, 1)
+            text = f"{before}{GIT_HOOK_BODY}{after}"
+        else:
+            sep = "" if text.endswith("\n") else "\n"
+            text = f"{text}{sep}\n{GIT_HOOK_BODY}\n"
+    else:
+        text = f"#!/bin/sh\n{GIT_HOOK_BODY}\n"
+    hook.write_text(text, encoding="utf-8")
+    if os.name != "nt":
+        hook.chmod(hook.stat().st_mode | 0o111)
+    return True, str(hook)
+
+
+def remove_git_hook(start: Path | None = None) -> bool:
+    hdir = _find_git_hooks_dir(start)
+    if not hdir:
+        return False
+    hook = hdir / "pre-commit"
+    if not hook.exists():
+        return False
+    text = hook.read_text(encoding="utf-8")
+    if GIT_HOOK_START not in text or GIT_HOOK_END not in text:
+        return False
+    before, rest = text.split(GIT_HOOK_START, 1)
+    _, after = rest.split(GIT_HOOK_END, 1)
+    cleaned = (before.rstrip() + "\n" + after.lstrip()).strip()
+    if cleaned in ("", "#!/bin/sh", "#!/usr/bin/env sh", "#!/bin/bash"):
+        hook.unlink()
+    else:
+        hook.write_text(cleaned + "\n", encoding="utf-8")
+    return True
+
+
 def ssh_has_wheel(host: str) -> bool:
     if not shutil.which("ssh"):
         return False
@@ -120,12 +270,26 @@ def setup(a) -> int:
     home = Path.home()
     conf = read_conf()
 
+    if getattr(a, "unhook", False):
+        removed_any = False
+        if remove_claude_hooks(home):
+            say(f"unhooked {home / '.claude' / 'settings.json'}")
+            removed_any = True
+        if remove_git_hook():
+            say("unhooked git pre-commit")
+            removed_any = True
+        if not removed_any:
+            say("☸ no wheel hooks found to remove.")
+        return 0
+
     if a.uninstall:
         for d in skill_dirs(conf) + [Path(x) for x in a.skills_dir]:
             t = d / "wheel"
             if is_ours(t) or t.is_symlink():
                 shutil.rmtree(t) if is_ours(t) else t.unlink()
                 say(f"removed  {t}")
+        if remove_claude_hooks(home):
+            say(f"unhooked {home / '.claude' / 'settings.json'}")
         write_conf(skill_dirs="")
         say("☸ removed the skill from your agents. Your lessons and ledger were kept.")
         say("  To remove the command too: uv tool uninstall agent-wheel, pipx uninstall agent-wheel, "
@@ -167,6 +331,13 @@ def setup(a) -> int:
     if a.installer:
         changes["installer"] = a.installer
     conf = write_conf(**changes)
+
+    if getattr(a, "hooks", False):
+        ok, detail = install_claude_hooks(home)
+        say(f"hooks    {'added ' + detail if ok else 'skipped (' + detail + ')'}")
+    if getattr(a, "git_hook", False):
+        ok, detail = install_git_hook()
+        say(f"git-hook {'added ' + detail if ok else 'skipped (' + detail + ')'}")
 
     where = f"on {conf['remote']} (over ssh)" if conf.get("remote") else "on this machine"
     say(f"ledger   {where}")
@@ -210,6 +381,10 @@ def doctor(a) -> int:
             line(ver == __version__, f"{name}: {t}" + ("" if ver == __version__ else f" (old {ver}: run wheel setup)"))
         else:
             line(False, f"{name}: skill missing, run: wheel setup")
+    if (home / ".claude").is_dir():
+        hooked = has_claude_hooks(home)
+        line(True if hooked else None,
+             "claude hooks: enabled" if hooked else "claude hooks: off (optional: wheel setup --hooks)")
     on_path = shutil.which("wheel")
     line(True if on_path else None, f"wheel on PATH: {on_path or 'not in this shell (open a new terminal)'}")
     return 0 if ok else 1

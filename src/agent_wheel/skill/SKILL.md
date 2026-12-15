@@ -42,5 +42,6 @@ wheel adapt <id> --change "<what changed>" --verify "<test/check cmd>" [--promot
 
 ## Hygiene & safety
 
-- Check health with `wheel status --pending` and `wheel stats`. Retire obsolete wheels with `wheel refine <id> --retire`.
+- Check health with `wheel status --pending`, `wheel status --stale`, and `wheel stats`. Retire obsolete wheels with `wheel refine <id> --retire`.
+- Scope is auto-detected from git (use `--global` for cross-repo rules); error codes in `--evidence` auto-link matching issues.
 - Never store secrets, hand-edit the ledger/skill, or make lasting rule/code changes without user OK.

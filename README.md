@@ -72,6 +72,8 @@ pip install git+https://github.com/britexstudy-gif/wheel && wheel setup
 | Want to... | Run |
 |---|---|
 | add it to another agent too | `wheel setup --skills-dir ~/.cursor/skills` |
+| auto-inject matching guards in Claude Code | `wheel setup --hooks` |
+| run `--check` guards on `git commit` | `wheel setup --git-hook` |
 | share one wheel between machines | `wheel setup --remote my-server` |
 | also write lessons into an Obsidian vault | `wheel setup --vault ~/my-vault` |
 | check everything is set up | `wheel doctor` |
@@ -90,8 +92,8 @@ On Windows, set them first: `$env:WHEEL_ARGS="--remote my-server"`.
 | `wheel refine <id> [--lesson\|--guard\|--proposal\|--check\|--retire]` | update or retire a wheel without adding a fake hit |
 | `wheel merge <src> <dst>` | combine duplicate wheels so repeats converge to a fix |
 | `wheel adapt <id> --change "<what changed>" [--verify "<cmd>"] [--promote FILE]` | verify and close a lasting fix (and optionally promote a 1-line rule into `AGENTS.md`/`CLAUDE.md`) |
-| `wheel status [--open\|--pending]` | every wheel, or only those waiting for adaptation |
-| `wheel stats` | is it working? repeat rate should fall, adapt rate should rise |
+| `wheel status [--open\|--pending\|--stale]` | list wheels, pending adaptations, or idle guards ready to retire |
+| `wheel stats` | repeat rate (all-time + rolling 30d) and adaptation rate |
 | `wheel import-lessons` | turn an existing `Lessons.md` into wheels |
 
 ## Safe by design

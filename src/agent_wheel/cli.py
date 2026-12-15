@@ -26,6 +26,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -49,9 +50,38 @@ STOP = set(
     "they them fix fixed fixing check checking update updating add added adding change "
     "changing work working task issue problem".split()
 )
+SYNONYM_GROUPS = [
+    ("oom", "memory", "vram", "ram", "heap"),
+    ("postgres", "postgresql", "psql", "pg"),
+    ("npm", "node", "nodejs", "node_modules", "pnpm", "yarn", "bun"),
+    ("python", "py", "pip", "venv", "virtualenv", "conda", "uv", "pytest"),
+    ("typescript", "ts", "tsc", "tsx"),
+    ("javascript", "js", "jsx", "esm", "cjs"),
+    ("docker", "container", "dockerfile", "compose"),
+    ("kubernetes", "k8s", "kubectl", "helm", "pod"),
+    ("auth", "oauth", "jwt", "token", "login", "credential", "permission", "401", "403"),
+    ("cuda", "gpu", "optix", "nvidia", "rocm", "mps"),
+    ("git", "branch", "rebase", "merge", "commit", "push", "pull"),
+    ("ssh", "scp", "sftp", "remote"),
+    ("timeout", "hang", "hung", "stall", "deadlock", "freeze"),
+    ("encoding", "utf8", "utf", "unicode", "charmap", "cp1252"),
+    ("deps", "dep", "dependency", "package", "module", "import"),
+    ("path", "env", "dotenv", "environ"),
+    ("port", "eaddrinuse", "socket", "bind", "listen"),
+    ("rate", "ratelimit", "429", "quota", "throttle"),
+    ("tls", "ssl", "cert", "certificate", "https"),
+]
 AGENT_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 PROMOTE_START = "<!-- wheel:start -->"
 PROMOTE_END = "<!-- wheel:end -->"
+CORRECTION_RE = re.compile(
+    r"\b(again|still broken|told you|never do|stop doing|always do|why did you|same mistake|already told)\b",
+    re.I,
+)
+SIG_RE = re.compile(
+    r"\b(?:[A-Z][a-zA-Z0-9]{2,}(?:Error|Exception)|E[A-Z]{3,12}|SIG[A-Z]{3,8}|OOM|"
+    r"401|403|404|408|409|422|429|500|502|503|504)\b"
+)
 
 
 def agent_name(v: str) -> str:
@@ -91,10 +121,27 @@ def ledger_path() -> Path:
     v = vault()
     if v:
         return v / "Agents" / "Wheel" / "ledger.json"
-    return Path.home() / ".wheel" / "ledger.json"
+    return agents.wheel_home() / "ledger.json"
 
 
-# ---------- storage ----------
+def cache_path() -> Path:
+    return agents.wheel_home() / "cache.json"
+
+
+def detect_scope(start: Path | None = None) -> str | None:
+    """Auto-detect project scope from the nearest enclosing .git folder/file."""
+    try:
+        cur = (start or Path.cwd()).resolve()
+    except OSError:
+        return None
+    for p in (cur, *cur.parents):
+        if (p / ".git").exists():
+            name = re.sub(r"[^a-z0-9._-]+", "-", p.name.lower()).strip("-")
+            return name or None
+    return None
+
+
+# ---------- storage & remote cache ----------
 
 def empty() -> dict:
     return {"version": 1, "wheels": {}}
@@ -141,6 +188,70 @@ def locked_ledger(write: bool = True):
         lock.close()
 
 
+def ssh_cmd(host: str, remote_cmd: str) -> list[str]:
+    cmd = ["ssh", "-o", "ConnectTimeout=10"]
+    if os.name != "nt":
+        sock_dir = agents.wheel_home()
+        sock_dir.mkdir(parents=True, exist_ok=True)
+        cmd += ["-o", "ControlMaster=auto", "-o", "ControlPersist=120",
+                "-o", f"ControlPath={sock_dir / 'ssh-%C'}"]
+    cmd += [host, remote_cmd]
+    return cmd
+
+
+def fetch_remote_ledger(host: str, force: bool = False) -> tuple[dict | None, bool]:
+    """Fetch remote ledger into ~/.wheel/cache.json with TTL + offline fallback.
+
+    Returns (data, from_offline_cache).
+    """
+    ttl = int(os.environ.get("WHEEL_CACHE_TTL", "60"))
+    cp = cache_path()
+    if not force and ttl > 0 and cp.exists():
+        try:
+            age = time.time() - cp.stat().st_mtime
+            if age <= ttl:
+                return json.loads(cp.read_text(encoding="utf-8")), False
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    try:
+        r = subprocess.run(ssh_cmd(host, "~/.local/bin/wheel dump"),
+                           capture_output=True, text=True, timeout=15)
+        if r.returncode == 0 and r.stdout.strip():
+            data = json.loads(r.stdout)
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            cp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            return data, False
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        pass
+
+    if cp.exists():
+        try:
+            return json.loads(cp.read_text(encoding="utf-8")), True
+        except (OSError, json.JSONDecodeError):
+            pass
+    return None, False
+
+
+def invalidate_cache() -> None:
+    try:
+        cache_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def load_read_ledger(refresh: bool = False) -> tuple[dict, bool]:
+    """Load ledger for read-only commands, transparently using remote cache if configured."""
+    host = remote_host()
+    if host:
+        data, offline = fetch_remote_ledger(host, force=refresh)
+        if data is not None:
+            return data, offline
+        return empty(), True
+    with locked_ledger(write=False) as data:
+        return data, False
+
+
 # ---------- matching ----------
 
 def stem(w: str) -> str:
@@ -163,8 +274,28 @@ def stem(w: str) -> str:
     return w
 
 
+SYN_MAP: dict[str, str] = {}
+for _grp in SYNONYM_GROUPS:
+    _canon = "~" + _grp[0]
+    for _word in _grp:
+        SYN_MAP[stem(_word)] = _canon
+        SYN_MAP[_word] = _canon
+
+
 def tokens(text: str) -> set[str]:
-    return {stem(w) for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in STOP and len(w) > 1}
+    return {stem(w) for w in re.findall(r"[a-z0-9_]+", text.lower()) if w not in STOP and len(w) > 1}
+
+
+def canonical(toks: set[str]) -> set[str]:
+    return {SYN_MAP.get(t, t) for t in toks}
+
+
+def extract_signatures(text: str | None) -> set[str]:
+    """Extract technical error codes, exception names and HTTP error codes."""
+    if not text:
+        return set()
+    sigs = [m.group(0).lower() for m in SIG_RE.finditer(text)]
+    return set(sigs[:6])
 
 
 SECRET_RE = re.compile(
@@ -189,10 +320,13 @@ def similarity(a: str, b: str) -> float:
     ta, tb = tokens(a), tokens(b)
     if not ta or not tb:
         return 0.0
-    return len(ta & tb) / len(ta | tb)
+    exact = len(ta & tb) / len(ta | tb)
+    ca, cb = canonical(ta), canonical(tb)
+    syn = 0.85 * (len(ca & cb) / len(ca | cb)) if (ca and cb) else 0.0
+    return max(exact, syn)
 
 
-def find(data: dict, phenomenon: str, threshold: float = 0.5):
+def find(data: dict, phenomenon: str, threshold: float = 0.5, extra_sigs: set[str] | None = None):
     w = data["wheels"]
     if phenomenon in w:
         return phenomenon, 1.0
@@ -200,13 +334,18 @@ def find(data: dict, phenomenon: str, threshold: float = 0.5):
     if s in w:
         return s, 1.0
     best, score = None, 0.0
+    sigs = extra_sigs or set()
     for wid, wh in w.items():
         if wh.get("status") == "retired":
             continue
         candidates = [wh["phenomenon"], *wh.get("aliases", [])]
-        if wh.get("tags"):
-            candidates.append(" ".join(wh["tags"]))
+        wh_tags = set(wh.get("tags", []))
+        if wh_tags:
+            candidates.append(" ".join(wh_tags))
         sc = max((similarity(phenomenon, c) for c in candidates), default=0.0)
+        if sigs and (sigs & wh_tags):
+            # Shared error signature + some lexical/synonym overlap boosts match
+            sc = max(sc, min(0.9, sc + 0.35))
         if sc > score:
             best, score = wid, sc
     return (best, score) if score >= threshold else (None, score)
@@ -227,6 +366,31 @@ def near_match(data: dict, phenomenon: str, exclude: str, low: float = 0.3, high
 
 def today() -> str:
     return dt.date.today().isoformat()
+
+
+def parse_date(s: str | None) -> dt.date | None:
+    if not s:
+        return None
+    try:
+        return dt.date.fromisoformat(s[:10])
+    except ValueError:
+        return None
+
+
+def last_hit_date(wh: dict) -> str:
+    if wh.get("last_hit"):
+        return wh["last_hit"]
+    hits = wh.get("hits") or []
+    if hits:
+        return max(h.get("date", "") for h in hits)
+    return wh.get("created", "")
+
+
+def days_since_hit(wh: dict, ref: dt.date | None = None) -> int | None:
+    d = parse_date(last_hit_date(wh))
+    if not d:
+        return None
+    return max(((ref or dt.date.today()) - d).days, 0)
 
 
 def dots(turn: int) -> str:
@@ -318,17 +482,117 @@ def wheel_todo(wid: str, wh: dict) -> str | None:
     return None
 
 
+def match_guards(
+    data: dict,
+    query: str,
+    scope: str = "",
+    include_all: bool = False,
+    limit: int = 5,
+    budget: int = 900,
+    full: bool = False,
+    show_checks: bool = True,
+) -> tuple[list[str], list[tuple[str, dict]]]:
+    """Match and format active guards within a strict character budget."""
+    qt = tokens(query) | extract_signatures(query)
+    if query and not qt:
+        qt = {stem(w) for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 1}
+    qcanon = canonical(qt)
+    scope = (scope or "").strip().lower()
+
+    rows = []
+    for wid, wh in data["wheels"].items():
+        if wh.get("status") == "retired":
+            continue
+        if wh.get("status") == "adapted" and not include_all:
+            continue
+        if not include_all and not is_guard_active(wh):
+            continue
+
+        status_boost = {"regressed": 0.5, "proposed": 0.25}.get(wh["status"], 0.0)
+        if not qt:
+            score = 1.0 + status_boost
+        else:
+            title_toks = tokens(" ".join([wh["phenomenon"], *wh.get("aliases", []), *wh.get("tags", [])]))
+            title_toks |= {t.lower() for t in wh.get("tags", [])}
+            body_toks = tokens(" ".join([wh.get("guard") or "", wh.get("lesson") or "", wh.get("proposal") or ""]))
+            title_hits = len(qt & title_toks)
+            body_hits = len(qt & (body_toks - title_toks))
+
+            # Synonym-level matches for tokens that didn't match literally
+            unmatched_q = qt - title_toks - body_toks
+            syn_title = len(canonical(unmatched_q) & canonical(title_toks)) if unmatched_q else 0
+            syn_body = len(canonical(unmatched_q) & (canonical(body_toks) - canonical(title_toks))) if unmatched_q else 0
+
+            if title_hits == 0 and body_hits == 0 and syn_title == 0 and syn_body == 0:
+                continue
+            if len(qt) >= 3 and title_hits == 0 and syn_title == 0 and (body_hits + syn_body) < 2:
+                continue
+            score = (title_hits * 1.5 + body_hits * 0.75 + syn_title * 0.9 + syn_body * 0.5) / len(qt) + status_boost
+
+        if scope and (wh.get("scope") or "").lower() == scope:
+            score += 0.25
+        rows.append((score, wh["turn"], len(wh["hits"]), wid, wh))
+
+    if not rows:
+        return [], []
+
+    rows.sort(key=lambda r: (-r[0], -r[1], -r[2]))
+    selected = rows[:limit]
+    cap = 0 if full else budget
+    max_len = 0 if full else 160
+
+    lines = ["☸ guards:"]
+    used = len(lines[0])
+    shown: list[tuple[str, dict]] = []
+    omitted = 0
+
+    for _, _, _, wid, wh in selected:
+        if wh["status"] == "regressed":
+            tag = " REGRESSED:"
+            text = wh.get("guard") or wh.get("lesson") or wh["phenomenon"]
+        elif wh["status"] == "proposed":
+            tag = " ADAPT:"
+            text = wh.get("proposal") or wh.get("guard") or wh.get("lesson") or ""
+        elif wh["status"] == "adapted":
+            tag = " FIXED:"
+            text = wh.get("adaptation") or wh.get("guard") or wh.get("lesson") or ""
+        else:
+            tag = ""
+            text = wh.get("guard") or wh.get("lesson") or ""
+
+        if max_len and len(text) > max_len:
+            text = text[: max_len - 3].rstrip() + "..."
+        line = f"- [{wid}]{tag} {text}"
+        if show_checks and wh.get("check"):
+            chk = f" | check: `{wh['check']}`"
+            if not max_len or len(line) + len(chk) <= max_len + 60:
+                line += chk
+
+        if cap and shown and used + len(line) + 1 > cap:
+            omitted += 1
+            continue
+        lines.append(line)
+        used += len(line) + 1
+        shown.append((wid, wh))
+
+    extra_omitted = max(len(rows) - len(selected), 0) + omitted
+    if extra_omitted:
+        lines.append(f"  (+{extra_omitted} more; narrow keywords or pass --full)")
+    return lines, shown
+
+
 # ---------- commands ----------
 
 def cmd_spin(a) -> int:
     agent = a.agent.lower()
     for f in ("phenomenon", "evidence", "lesson", "guard", "proposal", "check", "scope"):
         setattr(a, f, scrub(getattr(a, f)))
-    extra_tags = parse_tags(a.tags)
+    extra_tags = set(parse_tags(a.tags)) | extract_signatures(a.evidence) | extract_signatures(a.phenomenon)
+    auto_scope = None if a.global_scope else (a.scope or detect_scope())
     near = None
 
     with locked_ledger() as data:
-        wid, score = (None, 0.0) if a.new else find(data, a.phenomenon)
+        wid, score = (None, 0.0) if a.new else find(data, a.phenomenon, extra_sigs=extract_signatures(a.evidence))
         created = wid is None
         if created:
             wid = slug(a.phenomenon)
@@ -340,8 +604,8 @@ def cmd_spin(a) -> int:
                 "phenomenon": a.phenomenon, "aliases": [], "turn": 0,
                 "status": "spinning", "created": today(), "hits": [],
                 "lesson": None, "guard": None, "proposal": None, "check": None,
-                "adaptation": None, "scope": a.scope or None,
-                "tags": sorted(tokens(a.phenomenon) | set(extra_tags)),
+                "adaptation": None, "scope": auto_scope,
+                "tags": sorted(tokens(a.phenomenon) | extra_tags),
             }
             near = near_match(data, a.phenomenon, exclude=wid)
 
@@ -349,9 +613,14 @@ def cmd_spin(a) -> int:
         if a.phenomenon != wh["phenomenon"] and a.phenomenon not in wh["aliases"]:
             wh["aliases"].append(a.phenomenon)
         if extra_tags:
-            wh["tags"] = sorted(set(wh.get("tags", [])) | set(extra_tags))
-        if a.scope:
+            wh["tags"] = sorted(set(wh.get("tags", [])) | extra_tags)
+        if a.global_scope:
+            wh["scope"] = None
+        elif a.scope:
             wh["scope"] = a.scope
+        elif not created and auto_scope and wh.get("scope") and wh["scope"] != auto_scope:
+            # Recurring across multiple repos -> promote to global scope
+            wh["scope"] = None
 
         hit = {"date": today(), "agent": agent, "evidence": a.evidence}
         if a.user:
@@ -418,7 +687,6 @@ def cmd_refine(a) -> int:
     with locked_ledger() as data:
         wid, _ = find(data, a.id)
         if not wid:
-            # Also check retired wheels by exact id when reopening
             if a.id in data["wheels"]:
                 wid = a.id
             else:
@@ -494,6 +762,8 @@ def cmd_merge(a) -> int:
         for field in ("lesson", "guard", "proposal", "check", "scope"):
             if not dst.get(field) and src.get(field):
                 dst[field] = src[field]
+        if dst.get("scope") and src.get("scope") and dst["scope"] != src["scope"]:
+            dst["scope"] = None
         if src.get("failed_fixes"):
             dst.setdefault("failed_fixes", []).extend(src["failed_fixes"])
 
@@ -560,84 +830,19 @@ def cmd_adapt(a) -> int:
 
 def cmd_guard(a) -> int:
     query = " ".join(a.keywords)
-    qt = tokens(query)
-    if query and not qt:
-        qt = {stem(w) for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 1}
-    scope = (a.scope or "").strip().lower()
+    scope = a.scope if a.scope is not None else (detect_scope() or "")
+    data, offline = load_read_ledger(refresh=a.refresh)
+    lines, shown = match_guards(
+        data, query, scope=scope, include_all=a.all,
+        limit=a.limit, budget=a.budget, full=a.full, show_checks=not a.run,
+    )
 
-    with locked_ledger(write=False) as data:
-        rows = []
-        for wid, wh in data["wheels"].items():
-            if wh.get("status") == "retired":
-                continue
-            if wh.get("status") == "adapted" and not a.all:
-                continue
-            if not a.all and not is_guard_active(wh):
-                continue
-
-            status_boost = {"regressed": 0.5, "proposed": 0.25}.get(wh["status"], 0.0)
-            if not qt:
-                score = 1.0 + status_boost
-            else:
-                title_toks = tokens(" ".join([wh["phenomenon"], *wh.get("aliases", []), *wh.get("tags", [])]))
-                body_toks = tokens(" ".join([wh.get("guard") or "", wh.get("lesson") or "", wh.get("proposal") or ""]))
-                title_hits = len(qt & title_toks)
-                body_hits = len(qt & (body_toks - title_toks))
-                if title_hits == 0 and body_hits == 0:
-                    continue
-                if len(qt) >= 3 and title_hits == 0 and body_hits < 2:
-                    continue
-                score = (title_hits * 1.5 + body_hits * 0.75) / len(qt) + status_boost
-            if scope and (wh.get("scope") or "").lower() == scope:
-                score += 0.2
-            rows.append((score, wh["turn"], len(wh["hits"]), wid, wh))
-
-    if not rows:
-        print("☸ no guards match.")
+    if not lines:
+        print("☸ no guards match." + (" (offline cache)" if offline else ""))
         return 0
 
-    rows.sort(key=lambda r: (-r[0], -r[1], -r[2]))
-    selected = rows[: a.limit]
-    budget = 0 if a.full else a.budget
-    max_len = 0 if a.full else 160
-
-    lines = ["☸ guards:"]
-    used = len(lines[0])
-    shown = []
-    omitted = 0
-
-    for _, _, _, wid, wh in selected:
-        if wh["status"] == "regressed":
-            tag = " REGRESSED:"
-            text = wh.get("guard") or wh.get("lesson") or wh["phenomenon"]
-        elif wh["status"] == "proposed":
-            tag = " ADAPT:"
-            text = wh.get("proposal") or wh.get("guard") or wh.get("lesson") or ""
-        elif wh["status"] == "adapted":
-            tag = " FIXED:"
-            text = wh.get("adaptation") or wh.get("guard") or wh.get("lesson") or ""
-        else:
-            tag = ""
-            text = wh.get("guard") or wh.get("lesson") or ""
-
-        if max_len and len(text) > max_len:
-            text = text[: max_len - 3].rstrip() + "..."
-        line = f"- [{wid}]{tag} {text}"
-        if wh.get("check") and not a.run:
-            chk = f" | check: `{wh['check']}`"
-            if not max_len or len(line) + len(chk) <= max_len + 60:
-                line += chk
-
-        if budget and shown and used + len(line) + 1 > budget:
-            omitted += 1
-            continue
-        lines.append(line)
-        used += len(line) + 1
-        shown.append((wid, wh))
-
-    extra_omitted = max(len(rows) - len(selected), 0) + omitted
-    if extra_omitted:
-        lines.append(f"  (+{extra_omitted} more; narrow keywords or pass --full)")
+    if offline:
+        lines[0] += " (offline cache)"
     print("\n".join(lines))
 
     rc = 0
@@ -653,29 +858,118 @@ def cmd_guard(a) -> int:
     return rc
 
 
+def cmd_hook(a) -> int:
+    """Lightweight hook entry points for Claude Code and git (silent when nothing applies)."""
+    if a.event == "pre-commit":
+        scope = detect_scope() or ""
+        data, _ = load_read_ledger()
+        checks = []
+        for wid, wh in data["wheels"].items():
+            if wh.get("status") == "retired" or not wh.get("check"):
+                continue
+            wh_scope = (wh.get("scope") or "").lower()
+            if a.all or not wh_scope or (scope and wh_scope == scope):
+                checks.append((wid, wh["check"]))
+        rc = 0
+        for wid, cmd in checks:
+            ok, detail = run_shell_check(cmd)
+            if not ok:
+                print(f"☸ [FAIL] {wid}: {detail}", file=sys.stderr)
+                rc = 1
+        return rc
+
+    raw = "" if sys.stdin.isatty() else sys.stdin.read()
+    payload = {}
+    if raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except json.JSONDecodeError:
+            pass
+
+    if a.event == "prompt":
+        text = str(payload.get("prompt") or payload.get("user_prompt") or ("" if payload else raw)).strip()
+        if not text:
+            return 0
+        is_correction = bool(CORRECTION_RE.search(text))
+        words = re.findall(r"[a-zA-Z0-9_]+", text)
+        if len(words) < 4 and not is_correction:
+            return 0
+        data, _ = load_read_ledger()
+        scope = detect_scope() or ""
+        lines, _ = match_guards(data, text, scope=scope, limit=3, budget=500, show_checks=True)
+        out = list(lines)
+        if is_correction:
+            out.append('☸ correction cue — spin if needed: wheel spin "<problem>" --agent claude --evidence "..." -u')
+        if out:
+            print("\n".join(out))
+        return 0
+
+    if a.event == "post-tool":
+        # Inspect tool error/stderr/response text; stay silent unless an active guard matches
+        parts = []
+        for key in ("error", "stderr", "tool_error"):
+            if payload.get(key):
+                parts.append(str(payload[key]))
+        resp = payload.get("tool_response")
+        if isinstance(resp, dict):
+            if resp.get("is_error") or resp.get("exit_code") not in (None, 0):
+                for key in ("stderr", "stdout", "error", "content"):
+                    if resp.get(key):
+                        parts.append(str(resp[key]))
+        elif isinstance(resp, str) and any(k in resp.lower() for k in ("error", "failed", "traceback", "exception")):
+            parts.append(resp)
+        err_text = " ".join(parts).strip()
+        if not err_text:
+            return 0
+        data, _ = load_read_ledger()
+        scope = detect_scope() or ""
+        lines, _ = match_guards(data, err_text[:500], scope=scope, limit=2, budget=360, show_checks=False)
+        if lines:
+            print("\n".join(lines))
+        return 0
+
+    return 0
+
+
 def cmd_status(a) -> int:
-    with locked_ledger(write=False) as data:
-        w = data["wheels"]
+    data, offline = load_read_ledger(refresh=a.refresh)
+    w = data["wheels"]
     if not w:
         print("☸ the wheel has not turned yet.")
         return 0
     order = {"regressed": 0, "proposed": 1, "spinning": 2, "adapted": 3, "retired": 4}
     shown = 0
     for wid, wh in sorted(w.items(), key=lambda kv: (order.get(kv[1]["status"], 9), -kv[1]["turn"])):
+        if a.stale:
+            age = days_since_hit(wh)
+            if not is_guard_active(wh) or age is None or age < a.days:
+                continue
+            print(f"{dots(wh['turn'])} {age:>3}d idle  {len(wh['hits']):>3} hits  {wid}")
+            shown += 1
+            continue
         if a.pending and wh["status"] not in ("regressed", "proposed"):
             continue
         if a.open and wh["status"] in ("adapted", "retired"):
             continue
         if not a.all and wh["status"] == "retired":
             continue
-        print(f"{dots(wh['turn'])} {wh['status']:<9} {len(wh['hits']):>3} hits  {wid}")
+        sc = f"  [{wh['scope']}]" if wh.get("scope") else ""
+        print(f"{dots(wh['turn'])} {wh['status']:<9} {len(wh['hits']):>3} hits  {wid}{sc}")
         shown += 1
     if not shown:
         print("☸ none.")
+    elif a.stale:
+        print("  retire stale guards with: wheel refine <id> --retire")
+    if offline:
+        print("  (offline cache)")
     return 0
 
 
-def stats(data: dict) -> dict:
+def stats(data: dict, days: int = 30, stale_days: int = 60, ref_date: dt.date | None = None) -> dict:
+    ref = ref_date or dt.date.today()
+    cutoff = (ref - dt.timedelta(days=days)).isoformat()
     w = list(data["wheels"].values())
     hits = sum(len(x["hits"]) for x in w)
     adapted = sum(1 for x in w if x["status"] == "adapted")
@@ -685,6 +979,20 @@ def stats(data: dict) -> dict:
     active = sum(1 for x in w if is_guard_active(x))
     repeat = sum(max(len(x["hits"]) - 1, 0) for x in w)
     recurring = sum(1 for x in w if len(x["hits"]) >= 2 and x["status"] != "retired")
+
+    hits_30d = 0
+    repeat_30d = 0
+    stale = 0
+    for x in w:
+        for idx, h in enumerate(x.get("hits", [])):
+            if h.get("date", "") >= cutoff:
+                hits_30d += 1
+                if idx > 0:
+                    repeat_30d += 1
+        age = days_since_hit(x, ref=ref)
+        if is_guard_active(x) and age is not None and age >= stale_days:
+            stale += 1
+
     return {
         "wheels": len(w),
         "hits": hits,
@@ -693,23 +1001,36 @@ def stats(data: dict) -> dict:
         "pending": pending,
         "active": active,
         "retired": retired,
+        "stale": stale,
         "repeat_hits": repeat,
         "repeat_rate": round(repeat / hits, 3) if hits else 0.0,
+        "hits_30d": hits_30d,
+        "repeat_hits_30d": repeat_30d,
+        "repeat_rate_30d": round(repeat_30d / hits_30d, 3) if hits_30d else 0.0,
         "adapt_rate": round(adapted / recurring, 3) if recurring else 0.0,
     }
 
 
 def cmd_stats(a) -> int:
-    with locked_ledger(write=False) as data:
-        s = stats(data)
+    data, offline = load_read_ledger(refresh=a.refresh)
+    s = stats(data)
     if a.json:
         print(json.dumps(s, indent=1))
     else:
+        stale_txt = f" · {s['stale']} stale" if s["stale"] else ""
+        cache_txt = " (offline cache)" if offline else ""
         print(
             f"☸ {s['wheels']} wheels ({s['active']} active, {s['pending']} need adapt, "
-            f"{s['adapted']} adapted, {s['regressed']} regressed) · "
-            f"{s['hits']} hits · repeat {s['repeat_rate']:.0%} · adapt {s['adapt_rate']:.0%}"
+            f"{s['adapted']} adapted, {s['regressed']} regressed{stale_txt}) · "
+            f"{s['hits']} hits · repeat {s['repeat_rate']:.0%} (30d: {s['repeat_rate_30d']:.0%}) · "
+            f"adapt {s['adapt_rate']:.0%}{cache_txt}"
         )
+    return 0
+
+
+def cmd_dump(a) -> int:
+    with locked_ledger(write=False) as data:
+        print(json.dumps(data, ensure_ascii=False))
     return 0
 
 
@@ -769,7 +1090,7 @@ def render(data: dict) -> str | None:
         "wheel: notice, lesson, guard, adapt. Run `wheel guard <task words>` before a task.", "",
         f"**{s['wheels']}** wheels · **{s['active']}** active · **{s['pending']}** need adapt · "
         f"**{s['adapted']}** adapted · **{s['regressed']}** regressed · "
-        f"repeat **{s['repeat_rate']:.0%}** · adapt **{s['adapt_rate']:.0%}**", "",
+        f"repeat **{s['repeat_rate']:.0%}** (30d: **{s['repeat_rate_30d']:.0%}**) · adapt **{s['adapt_rate']:.0%}**", "",
         "| Turn | Status | Problem | Guard / fix | Hits |", "|---|---|---|---|---|",
     ]
     order = {"regressed": 0, "proposed": 1, "spinning": 2, "adapted": 3, "retired": 4}
@@ -787,12 +1108,15 @@ def render(data: dict) -> str | None:
 
 def forward(argv: list[str], host: str) -> int:
     cmd = "~/.local/bin/wheel " + " ".join(shlex.quote(x) for x in argv)
-    return subprocess.run(["ssh", "-o", "ConnectTimeout=10", host, cmd]).returncode
+    rc = subprocess.run(ssh_cmd(host, cmd)).returncode
+    if rc == 0:
+        invalidate_cache()
+    return rc
 
 
 # ---------- cli ----------
 
-LOCAL_ONLY = {"setup", "doctor", "update", "--version", "-h", "--help"}
+LOCAL_ONLY = {"setup", "doctor", "update", "dump", "guard", "status", "stats", "hook", "--version", "-h", "--help"}
 
 
 def main(argv=None) -> int:
@@ -820,7 +1144,8 @@ def main(argv=None) -> int:
     s.add_argument("--proposal", help="the permanent fix to ask the user about")
     s.add_argument("--check", help="optional shell command to verify the guard")
     s.add_argument("--tags", help="comma-separated extra keywords for matching")
-    s.add_argument("--scope", help="optional project/repo scope name")
+    s.add_argument("--scope", help="override project/repo scope (default: auto-detected from git)")
+    s.add_argument("--global", dest="global_scope", action="store_true", help="mark wheel global (no repo scope)")
     s.add_argument("-u", "--user", action="store_true", help="user correction: fast-track past notice")
     s.add_argument("--new", action="store_true", help="never merge into an existing wheel")
     s.set_defaults(fn=cmd_spin)
@@ -855,21 +1180,34 @@ def main(argv=None) -> int:
     s.add_argument("keywords", nargs="*")
     s.add_argument("--limit", type=int, default=5)
     s.add_argument("--budget", type=int, default=900, help="max output chars (0 = unlimited)")
-    s.add_argument("--scope", help="boost guards matching this project/repo")
+    s.add_argument("--scope", help="override project/repo scope (default: auto-detected from git)")
     s.add_argument("--all", action="store_true", help="also show already-adapted wheels")
     s.add_argument("--run", action="store_true", help="execute attached --check commands")
     s.add_argument("--full", action="store_true", help="do not shorten lines or cap output")
+    s.add_argument("--refresh", action="store_true", help="bypass remote read cache")
     s.set_defaults(fn=cmd_guard)
+
+    s = sub.add_parser("hook", help="hook entry points for Claude Code and git")
+    s.add_argument("event", choices=["prompt", "post-tool", "pre-commit"])
+    s.add_argument("--all", action="store_true", help="for pre-commit: run checks across all scopes")
+    s.set_defaults(fn=cmd_hook)
 
     s = sub.add_parser("status", help="list wheels")
     s.add_argument("--open", action="store_true", help="hide adapted and retired wheels")
     s.add_argument("--pending", action="store_true", help="show only wheels waiting for adaptation")
+    s.add_argument("--stale", action="store_true", help="show active wheels idle for --days")
+    s.add_argument("--days", type=int, default=60, help="idle days threshold for --stale (default 60)")
     s.add_argument("--all", action="store_true", help="include retired wheels")
+    s.add_argument("--refresh", action="store_true", help="bypass remote read cache")
     s.set_defaults(fn=cmd_status)
 
     s = sub.add_parser("stats", help="is the loop working? repeat rate should fall, adapt rate rise")
     s.add_argument("--json", action="store_true")
+    s.add_argument("--refresh", action="store_true", help="bypass remote read cache")
     s.set_defaults(fn=cmd_stats)
+
+    s = sub.add_parser("dump", help=argparse.SUPPRESS)
+    s.set_defaults(fn=cmd_dump)
 
     s = sub.add_parser("import-lessons", help="seed wheels from Agents/Lessons.md (safe to rerun)")
     s.set_defaults(fn=cmd_import)
@@ -880,12 +1218,15 @@ def main(argv=None) -> int:
     s.add_argument("--remote", metavar="HOST", help="share the ledger kept on another machine (over ssh)")
     s.add_argument("--local", action="store_true", help="keep the ledger on this machine")
     s.add_argument("--vault", metavar="DIR", help="also write lessons and a board into this notes folder")
-    s.add_argument("--uninstall", action="store_true", help="remove the skill from your agents")
+    s.add_argument("--hooks", action="store_true", help="install lightweight Claude Code hooks (auto-guard on prompts)")
+    s.add_argument("--git-hook", action="store_true", help="install pre-commit check hook in the current git repo")
+    s.add_argument("--unhook", action="store_true", help="remove wheel hooks from Claude Code and current git repo")
+    s.add_argument("--uninstall", action="store_true", help="remove the skill and hooks from your agents")
     s.add_argument("--installer", help=argparse.SUPPRESS)
     s.add_argument("--quiet", action="store_true")
     s.set_defaults(fn=agents.setup)
 
-    s = sub.add_parser("doctor", help="check the install: skill copies, ledger, PATH, remote")
+    s = sub.add_parser("doctor", help="check the install: skill copies, ledger, PATH, remote, hooks")
     s.set_defaults(fn=agents.doctor)
 
     s = sub.add_parser("update", help="upgrade wheel and refresh the skill copies")
@@ -895,7 +1236,7 @@ def main(argv=None) -> int:
     s.set_defaults(fn=cmd_render)
 
     a = p.parse_args(argv)
-    if a.cmd not in ("setup", "update"):
+    if a.cmd not in ("setup", "update", "hook", "dump"):
         agents.refresh()
     return a.fn(a)
 

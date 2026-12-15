@@ -1,6 +1,14 @@
 # Changelog
 
 
+## 0.6.0 (2026-12-16)
+
+- **Optional automatic hooks:** `wheel setup --hooks` adds lightweight Claude Code `UserPromptSubmit` / `PostToolUse` hooks (`wheel hook prompt` / `wheel hook post-tool`, silent when nothing matches); `wheel setup --git-hook` installs a managed `pre-commit` check hook; `--unhook` and `--uninstall` remove only wheel's entries.
+- **Auto-detected git repo scope:** `spin` and `guard` detect the enclosing git repo automatically (`--global` overrides); wheels hit across multiple repos automatically promote to global scope.
+- **Smarter zero-dep matching:** Built-in dev synonym groups (`oom`/`memory`/`vram`, `pg`/`postgres`, `npm`/`node_modules`, `py`/`venv`, etc.) and automatic error-signature extraction (`ENOENT`, `UnicodeEncodeError`, `429`, etc.) from `--evidence`.
+- **Rolling 30-day metrics & stale pruning:** `wheel stats` now tracks `repeat_rate_30d` and `stale` count; `wheel status --stale` lists idle guards ready to retire.
+- **Fast offline-safe `--remote` mode:** SSH `ControlMaster` connection reuse on macOS/Linux plus a 60s local read cache (`~/.wheel/cache.json`) with offline fallback for `guard`, `status`, `stats`, and `hook`.
+
 ## 0.5.0 (2026-12-16)
 
 - **Context-lean by default:** `SKILL.md` trimmed by ~55% (generic boilerplate removed), `wheel guard` hides already-adapted wheels by default (`--all` shows them), caps output with `--budget` (default 900 chars) and `--limit 5`, filters generic filler words, and weights title/tag matches higher than body matches.
