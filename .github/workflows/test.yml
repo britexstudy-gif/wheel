@@ -19,11 +19,15 @@ jobs:
       - name: one-line install into a throwaway home (macOS, Linux)
         if: runner.os != 'Windows'
         run: |
-          export WHEEL_SOURCE="$PWD" HOME="$RUNNER_TEMP/home" && mkdir -p "$HOME/.claude"
+          export WHEEL_SOURCE="$PWD" HOME="$RUNNER_TEMP/home"
+          export XDG_BIN_HOME="$HOME/.local/bin" UV_TOOL_BIN_DIR="$HOME/.local/bin" PIPX_BIN_DIR="$HOME/.local/bin"
+          mkdir -p "$HOME/.claude"
           sh install.sh --local
-          "$HOME/.local/bin/wheel" spin "ci smoke" --agent claude --evidence "ci"
-          "$HOME/.local/bin/wheel" doctor
-          "$HOME/.local/bin/wheel" setup --uninstall
+          WHEEL="$HOME/.local/bin/wheel"
+          [ -x "$WHEEL" ] || WHEEL="$(command -v wheel)"
+          "$WHEEL" spin "ci smoke" --agent claude --evidence "ci"
+          "$WHEEL" doctor
+          "$WHEEL" setup --uninstall
       - name: one-line install (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -31,6 +35,7 @@ jobs:
           $env:WHEEL_SOURCE = "$PWD"; $env:WHEEL_ARGS = "--local"
           New-Item -ItemType Directory -Force "$HOME\.claude" | Out-Null
           ./install.ps1
+          $env:Path = "$HOME\.local\bin;$HOME\.wheel\venv\Scripts;$env:Path"
           wheel spin "ci smoke" --agent claude --evidence "ci"
           wheel doctor
           wheel setup --uninstall

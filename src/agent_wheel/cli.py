@@ -128,11 +128,11 @@ def locked_ledger(write: bool = True):
     lock = open(str(path) + ".lock", "a+")
     try:
         lock_file(lock, write)
-        data = json.loads(path.read_text()) if path.exists() and path.stat().st_size else empty()
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() and path.stat().st_size else empty()
         yield data
         if write:
             fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".ledger.")
-            with os.fdopen(fd, "w") as f:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=1, ensure_ascii=False)
             os.replace(tmp, path)
             render(data)
@@ -246,13 +246,13 @@ def append_lesson(agent: str, lesson: str) -> str | None:
         return None
     f = v / "Agents" / "Lessons.md"
     f.parent.mkdir(parents=True, exist_ok=True)
-    old = f.read_text() if f.exists() else "# Lessons all agents learned\n\n"
+    old = f.read_text(encoding="utf-8") if f.exists() else "# Lessons all agents learned\n\n"
     if lesson.lower() in old.lower():
         return None
     line = f"- {today()} [{agent}] {lesson} (wheel)\n"
     if not old.endswith("\n"):
         old += "\n"
-    f.write_text(old + line)
+    f.write_text(old + line, encoding="utf-8")
     return "lesson -> Agents/Lessons.md"
 
 
@@ -274,7 +274,7 @@ def promote_rule(path: Path, wid: str, text: str) -> Path:
     entry = f"- [{wid}] {clean}"
     path = path.expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
-    existing = path.read_text() if path.exists() else ""
+    existing = path.read_text(encoding="utf-8") if path.exists() else ""
 
     if PROMOTE_START in existing and PROMOTE_END in existing:
         before, rest = existing.split(PROMOTE_START, 1)
@@ -297,7 +297,7 @@ def promote_rule(path: Path, wid: str, text: str) -> Path:
         sep = "" if not existing else ("\n" if existing.endswith("\n") else "\n\n")
         updated = f"{existing}{sep}{PROMOTE_START}\n{entry}\n{PROMOTE_END}\n"
 
-    path.write_text(updated)
+    path.write_text(updated, encoding="utf-8")
     return path
 
 
@@ -726,7 +726,7 @@ def cmd_import(a) -> int:
     added = 0
     with locked_ledger() as data:
         known = {(wh.get("lesson") or "").lower() for wh in data["wheels"].values()}
-        for line in f.read_text().splitlines():
+        for line in f.read_text(encoding="utf-8").splitlines():
             m = LESSON_RE.match(line.strip())
             if not m or line.rstrip().endswith("(wheel)"):
                 continue
@@ -781,7 +781,7 @@ def render(data: dict) -> str | None:
         lines.append(f"| {dots(wh['turn'])} | {wh['status']} | {cell(wh['phenomenon'])} | {cell(g)} | {len(wh['hits'])} |")
     out = v / "Agents" / "Wheel.md"
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text("\n".join(lines) + "\n")
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return str(out)
 
 
@@ -796,6 +796,12 @@ LOCAL_ONLY = {"setup", "doctor", "update", "--version", "-h", "--help"}
 
 
 def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     argv = list(sys.argv[1:] if argv is None else argv)
     host = remote_host()
     if host and argv and argv[0] not in LOCAL_ONLY:

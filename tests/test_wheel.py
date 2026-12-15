@@ -33,7 +33,7 @@ class WheelTest(unittest.TestCase):
         os.environ.pop("WHEEL_HOME_DIR", None)
 
     def ledger(self):
-        return json.loads((self.vault / "Agents" / "Wheel" / "ledger.json").read_text())
+        return json.loads((self.vault / "Agents" / "Wheel" / "ledger.json").read_text(encoding="utf-8"))
 
     def spin(self, *extra, phen="npm deps half installed", agent="claude"):
         return run("spin", phen, "--agent", agent, "--evidence", "it broke", *extra)
@@ -43,7 +43,7 @@ class WheelTest(unittest.TestCase):
         self.assertIn("turn 1/4", out)
         _, out = self.spin("--lesson", "when node_modules exists, run npm ls first")
         self.assertIn("turn 2/4", out)
-        self.assertIn("when node_modules exists", (self.vault / "Agents" / "Lessons.md").read_text())
+        self.assertIn("when node_modules exists", (self.vault / "Agents" / "Lessons.md").read_text(encoding="utf-8"))
         _, out = self.spin("--guard", "run npm ls --depth=0 before trusting node_modules")
         self.assertIn("GUARD", out)
         _, out = self.spin("--proposal", "add npm ls to the setup script")
@@ -69,7 +69,7 @@ class WheelTest(unittest.TestCase):
         self.assertIn("needs --lesson", out)
         # lesson given late is still written once
         self.spin("--lesson", "when X do Y")
-        text = (self.vault / "Agents" / "Lessons.md").read_text()
+        text = (self.vault / "Agents" / "Lessons.md").read_text(encoding="utf-8")
         self.assertEqual(text.count("when X do Y"), 1)
 
     def test_regression_drops_back(self):
@@ -98,14 +98,14 @@ class WheelTest(unittest.TestCase):
         _, out = run("stats", "--json")
         s = json.loads(out)
         self.assertEqual((s["hits"], s["repeat_hits"]), (2, 1))
-        self.assertIn("| ●●○○ |", (self.vault / "Agents" / "Wheel.md").read_text())
+        self.assertIn("| ●●○○ |", (self.vault / "Agents" / "Wheel.md").read_text(encoding="utf-8"))
 
     def test_import_lessons_seeds_guards_once(self):
         (self.vault / "Agents" / "Lessons.md").write_text(
             "# Lessons\n\n"
             "- 2026-12-13 [claude] When a copied repo already has node_modules, run `npm ls` first (why: half installs).\n"
             "- 2026-12-13 [antigravity] When rendering Cycles GPU on the 3050, use CUDA never OPTIX.\n"
-            "not a lesson line\n")
+            "not a lesson line\n", encoding="utf-8")
         _, out = run("import-lessons")
         self.assertIn("imported 2", out)
         _, out = run("import-lessons")
@@ -243,21 +243,21 @@ class WheelTest(unittest.TestCase):
 
         # passing verify + promote writes managed block and preserves user text
         rules = Path(self.tmp.name) / "AGENTS.md"
-        rules.write_text("# My Repo Rules\n\nKeep tests fast.\n")
+        rules.write_text("# My Repo Rules\n\nKeep tests fast.\n", encoding="utf-8")
         code, out = run("adapt", "npm-deps-half-installed", "--change", "added check",
                         "--verify", f'"{sys.executable}" -c "pass"',
                         "--promote", str(rules))
         self.assertEqual(code, 0)
         self.assertIn("verified", out)
         self.assertIn("promoted", out)
-        content = rules.read_text()
+        content = rules.read_text(encoding="utf-8")
         self.assertIn("# My Repo Rules", content)
         self.assertIn("<!-- wheel:start -->", content)
         self.assertIn("- [npm-deps-half-installed] run npm ls first", content)
         # idempotent update on second promote
         run("adapt", "npm-deps-half-installed", "--change", "refined check",
             "--promote", str(rules), "--rule", "always run npm ls --depth=0")
-        content2 = rules.read_text()
+        content2 = rules.read_text(encoding="utf-8")
         self.assertEqual(content2.count("[npm-deps-half-installed]"), 1)
         self.assertIn("always run npm ls --depth=0", content2)
 
@@ -295,7 +295,9 @@ class SetupTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         self.old_home = os.environ.get("HOME")
+        self.old_profile = os.environ.get("USERPROFILE")
         os.environ["HOME"] = str(self.home)
+        os.environ["USERPROFILE"] = str(self.home)
         os.environ["WHEEL_HOME_DIR"] = str(self.home / ".wheel")
         (self.home / ".claude").mkdir()
         self.real_ssh = agents.ssh_has_wheel
@@ -303,7 +305,11 @@ class SetupTest(unittest.TestCase):
 
     def tearDown(self):
         agents.ssh_has_wheel = self.real_ssh
-        os.environ["HOME"] = self.old_home
+        for key, old in (("HOME", self.old_home), ("USERPROFILE", self.old_profile)):
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
         os.environ.pop("WHEEL_HOME_DIR", None)
         self.tmp.cleanup()
 
@@ -338,17 +344,17 @@ class SetupTest(unittest.TestCase):
 
     def test_team_file_is_copied(self):
         (self.home / ".wheel").mkdir()
-        (self.home / ".wheel/team.md").write_text("team notes")
+        (self.home / ".wheel/team.md").write_text("team notes", encoding="utf-8")
         run("setup", "--quiet")
-        self.assertEqual((self.home / ".claude/skills/wheel/team.md").read_text(), "team notes")
+        self.assertEqual((self.home / ".claude/skills/wheel/team.md").read_text(encoding="utf-8"), "team notes")
 
     def test_old_copies_refresh_and_uninstall_removes_only_ours(self):
         run("setup", "--quiet", "--remote", "myserver")
         self.assertEqual(agents.read_conf()["remote"], "myserver")
         marker = self.home / ".claude/skills/wheel/.agent-wheel"
-        marker.write_text("0.0.1\n")
+        marker.write_text("0.0.1\n", encoding="utf-8")
         agents.refresh()
-        self.assertEqual(marker.read_text().strip(), wheel.__version__)
+        self.assertEqual(marker.read_text(encoding="utf-8").strip(), wheel.__version__)
         (self.home / ".claude/skills/other").mkdir()
         run("setup", "--uninstall", "--quiet")
         self.assertFalse((self.home / ".claude/skills/wheel").exists())

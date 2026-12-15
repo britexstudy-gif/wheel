@@ -31,4 +31,9 @@ if (Get-Command uv -ErrorAction SilentlyContinue) {
     $env:Path = "$env:Path;$scripts"
 }
 
+$localBin = Join-Path $HOME ".local\bin"
+if ((Test-Path $localBin) -and -not (Get-Command wheel -ErrorAction SilentlyContinue)) {
+    $env:Path = "$localBin;$env:Path"
+}
+
 wheel setup --installer $how @extra

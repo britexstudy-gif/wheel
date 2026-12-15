@@ -42,7 +42,7 @@ def read_conf() -> dict:
     out = {}
     p = conf_path()
     if p.exists():
-        for line in p.read_text().splitlines():
+        for line in p.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.lstrip().startswith("#"):
                 k, v = line.split("=", 1)
                 out[k.strip()] = v.strip()
@@ -59,7 +59,7 @@ def write_conf(**changes) -> dict:
             c.pop(k, None)
     p = conf_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text("".join(f"{k}={v}\n" for k, v in c.items()))
+    p.write_text("".join(f"{k}={v}\n" for k, v in c.items()), encoding="utf-8")
     return c
 
 
@@ -86,7 +86,7 @@ def copy_skill(target: Path) -> None:
     team = wheel_home() / "team.md"
     if team.exists():
         shutil.copy2(team, target / "team.md")
-    (target / MARKER).write_text(__version__ + "\n")
+    (target / MARKER).write_text(__version__ + "\n", encoding="utf-8")
 
 
 def skill_dirs(conf: dict) -> list[Path]:
@@ -98,7 +98,7 @@ def refresh() -> None:
     try:
         for d in skill_dirs(read_conf()):
             t = d / "wheel"
-            if is_ours(t) and (t / MARKER).read_text().strip() != __version__:
+            if is_ours(t) and (t / MARKER).read_text(encoding="utf-8").strip() != __version__:
                 copy_skill(t)
     except OSError:
         pass
@@ -206,7 +206,7 @@ def doctor(a) -> int:
         if name != "shared" and not (home / proof).is_dir():
             line(None, f"{name}: not installed here")
         elif is_ours(t):
-            ver = (t / MARKER).read_text().strip()
+            ver = (t / MARKER).read_text(encoding="utf-8").strip()
             line(ver == __version__, f"{name}: {t}" + ("" if ver == __version__ else f" (old {ver}: run wheel setup)"))
         else:
             line(False, f"{name}: skill missing, run: wheel setup")
